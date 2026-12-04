@@ -3,12 +3,10 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+// Kept in sync with `Gpu::supports_dtype` and `src/gpu/shader.rs`.
 const TYPES: &[(&str, &str)] = &[
     ("Float", "float"),
     ("Float16", "half"),
-    ("Double", "double"),
-    ("Int8", "int8_t"),
-    ("Uint8", "uint8_t"),
     ("Int16", "int16_t"),
     ("Uint16", "uint16_t"),
     ("Int32", "int"),
@@ -44,11 +42,31 @@ fn slangc_path() -> String {
     "slangc".to_string()
 }
 
+fn shader_dir(out_dir: &Path) -> PathBuf {
+    if let Ok(target_dir) = env::var("CARGO_TARGET_DIR") {
+        return PathBuf::from(target_dir).join("shaders");
+    }
+    for ancestor in out_dir.ancestors() {
+        if ancestor.file_name().is_some_and(|n| n == "build")
+            && let Some(profile_dir) = ancestor.parent()
+            && let Some(target_dir) = profile_dir.parent()
+        {
+            return target_dir.join("shaders");
+        }
+    }
+    out_dir.to_path_buf()
+}
+
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-env-changed=SLANG_DIR");
 
     let out_dir = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR not set"));
+    let shaders_dir = shader_dir(&out_dir);
+    fs::create_dir_all(&shaders_dir).expect("Failed to create shader output directory");
+    println!("cargo:rustc-env=VKML_SHADER_DIR={}", shaders_dir.display());
+
+    let build_rs_mtime = fs::metadata("build.rs").and_then(|m| m.modified()).ok();
     let slangc = slangc_path();
 
     let mut slang_files = Vec::new();
@@ -60,13 +78,14 @@ fn main() {
 
     for path in slang_files {
         let name = path.file_stem().unwrap().to_str().unwrap();
-        let stamp_file = out_dir.join(format!("{name}.stamp"));
+        let stamp_file = shaders_dir.join(format!("{name}.stamp"));
 
-        // Skip compilation if the shader has already been compiled and is newer than the source
+        // Skip compilation if the shader is already compiled and newer than both the source and build.rs
         if stamp_file.exists()
             && let (Ok(stamp_meta), Ok(src_meta)) = (stamp_file.metadata(), path.metadata())
             && let (Ok(stamp_mtime), Ok(src_mtime)) = (stamp_meta.modified(), src_meta.modified())
             && stamp_mtime >= src_mtime
+            && build_rs_mtime.is_none_or(|bm| stamp_mtime >= bm)
         {
             continue;
         }
@@ -75,7 +94,7 @@ fn main() {
         let mut last_error = String::new();
 
         for (dtype_name, slang_type) in TYPES {
-            let out_file = out_dir.join(format!("{name}_{dtype_name}.spv"));
+            let out_file = shaders_dir.join(format!("{name}_{dtype_name}.spv"));
 
             let output = Command::new(&slangc)
                 .arg(&path)
