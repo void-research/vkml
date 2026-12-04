@@ -2,5 +2,5 @@
 /.cargo
 Cargo.lock
 
-/src/bin
+/examples/scratch
 /docs

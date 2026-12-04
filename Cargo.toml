@@ -2,6 +2,7 @@
 name = "vkml"
 version = "0.0.3"
 edition = "2024"
+rust-version = "1.100"
 authors = ["PieInOblivion"]
 license = "MIT"
 description = "High-level Vulkan-based machine learning library"
@@ -13,6 +14,7 @@ categories = ["science", "graphics", "hardware-support"]
 exclude = [
     ".cargo/*",
     "docs/*",
+    "examples/scratch/*",
     ".gitignore",
     "tests/*",
 ]
@@ -28,6 +30,6 @@ bytemuck = "1"
 zero-pool = "0.10"
 onnx-extractor = "0.5"
 
-#[dev-dependencies]
+[dev-dependencies]
 image = { version = "0.25", default-features = false, features = ["png"] }
 half = { version = "2", features = ["bytemuck"] }
