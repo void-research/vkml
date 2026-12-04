@@ -171,7 +171,7 @@ fn build_chunk_dag_and_mark_outputs(
     for chunk in chunks.iter_mut() {
         let produces_output = chunk.operations.iter().any(|&op| {
             tensor_graph.operations[op]
-                .get_output_tensor_ids()
+                .outputs
                 .iter()
                 .any(|tid| output_set.contains(tid))
         });
@@ -277,8 +277,8 @@ fn create_gpu_chunk_command_buffer(
         let mut writes = HashSet::new();
         for &op_id in layer {
             let instruction = compute_manager.tensor_graph.get_instruction_or_panic(op_id);
-            reads.extend(instruction.get_input_tensor_ids());
-            writes.extend(instruction.get_output_tensor_ids());
+            reads.extend(&instruction.inputs);
+            writes.extend(&instruction.outputs);
         }
         layer_reads.push(reads);
         layer_writes.push(writes);

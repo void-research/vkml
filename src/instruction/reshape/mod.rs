@@ -2,88 +2,53 @@ use crate::VKMLError;
 use crate::utils::math::product;
 use crate::{
     ComputeManager,
-    instruction::{Dispatch, Instruction, VkOperation},
+    instruction::{Dispatch, VkOperation},
     tensor::ComputeTarget,
     tensor_graph::TensorId,
 };
-use std::fmt::{Debug, Formatter, Result as FmtResult};
 
-pub struct ReshapeInstruction {
-    pub src: TensorId,
-    pub dst: TensorId,
+#[derive(Debug)]
+pub struct Reshape {
     // The target shape values as provided by the instruction (int64 values). May contain -1 and 0.
     pub shape_values: Vec<i64>,
     // allowzero forwarded from ONNX attribute
     pub allowzero: Option<i64>,
 }
 
-impl Debug for ReshapeInstruction {
-    fn fmt(&self, f: &mut Formatter<'_>) -> FmtResult {
-        write!(
-            f,
-            "Reshape(src={}, dst={}, shape={:?}, allowzero={:?})",
-            self.src, self.dst, self.shape_values, self.allowzero
-        )
-    }
-}
-
-impl Instruction for ReshapeInstruction {
-    fn get_input_tensor_ids(&self) -> Vec<TensorId> {
-        vec![self.src]
-    }
-
-    fn get_output_tensor_ids(&self) -> Vec<TensorId> {
-        vec![self.dst]
-    }
-
-    fn remap_tensor_ids(&mut self, new_inputs: &[TensorId], new_outputs: &[TensorId]) {
-        if !new_inputs.is_empty() {
-            self.src = new_inputs[0];
-        }
-
-        if !new_outputs.is_empty() {
-            self.dst = new_outputs[0];
-        }
-    }
-
-    fn select_operation(
+impl Reshape {
+    pub fn select_operation(
         &self,
+        inputs: &[TensorId],
+        outputs: &[TensorId],
         target: &ComputeTarget,
         _cm: &ComputeManager,
     ) -> Result<Option<Dispatch>, VKMLError> {
+        let (src, dst) = (inputs[0], outputs[0]);
         match target {
             ComputeTarget::Cpu => Ok(Some(Dispatch::Cpu)),
-            ComputeTarget::Gpu(_) => Ok(Some(Dispatch::Gpu(VkOperation::Copy {
-                src: self.src,
-                dst: self.dst,
-            }))),
+            ComputeTarget::Gpu(_) => Ok(Some(Dispatch::Gpu(VkOperation::Copy { src, dst }))),
         }
     }
 
-    fn execute_cpu(&self, cm: &ComputeManager) {
-        // Start from the stored shape values provided by the instruction
+    pub fn execute_cpu(&self, inputs: &[TensorId], outputs: &[TensorId], cm: &ComputeManager) {
+        let (src, dst) = (inputs[0], outputs[0]);
         let mut new_dims = self.shape_values.clone();
 
-        // Apply allowzero semantics: if allowzero is None or 0, zeros copy from input
         let allowzero_flag = self.allowzero.unwrap_or(0) != 0;
 
         if !allowzero_flag {
-            let src_desc = cm.tensor_read(self.src).desc().clone();
+            let src_desc = cm.tensor_read(src).desc().clone();
             let src_dims = src_desc.dims();
             for (i, val) in new_dims.iter_mut().enumerate() {
                 if *val == 0 {
                     *val = *src_dims.get(i).unwrap_or(&1);
                 }
             }
-        } else {
-            // allowzero==1: mixing -1 and 0 is invalid per ONNX. Check and error.
-            if new_dims.contains(&0) && new_dims.contains(&(-1)) {
-                panic!("Reshape: 'allowzero' set but shape contains both 0 and -1");
-            }
+        } else if new_dims.contains(&0) && new_dims.contains(&(-1)) {
+            panic!("Reshape: 'allowzero' set but shape contains both 0 and -1");
         }
 
-        // Infer -1 if present
-        let src_desc = cm.tensor_read(self.src).desc().clone();
+        let src_desc = cm.tensor_read(src).desc().clone();
         let src_num = src_desc.num_elements();
         let neg1_count = new_dims.iter().filter(|&&d| d == -1).count();
         if neg1_count > 1 {
@@ -110,25 +75,22 @@ impl Instruction for ReshapeInstruction {
                 }
             }
         } else {
-            // verify product matches
             let prod: usize = product(&new_dims);
             if prod != src_num {
                 panic!("Reshape: total elements do not match input tensor at runtime");
             }
         }
 
-        // Update dst tensor descriptor (panic on failure to preserve current invariants)
         {
-            let dst_t = cm.tensor_write(self.dst);
+            let dst_t = cm.tensor_write(dst);
             dst_t
                 .desc_mut()
                 .reshape(new_dims)
                 .expect("Invalid reshape at runtime");
         }
 
-        // Copy data between underlying buffers (reshape is logical concerning layout)
-        let src_tensor = cm.tensor_read(self.src);
-        let dst_tensor = cm.tensor_write(self.dst);
+        let src_tensor = cm.tensor_read(src);
+        let dst_tensor = cm.tensor_write(dst);
 
         dst_tensor.write(&src_tensor.read());
     }

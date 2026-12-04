@@ -2,55 +2,28 @@ mod f32_cpu;
 
 use crate::{
     ComputeManager,
-    instruction::{Dispatch, Instruction, concat::f32_cpu::f32_cpu},
+    instruction::{Dispatch, concat::f32_cpu::f32_cpu},
     tensor::ComputeTarget,
     tensor_graph::TensorId,
     utils::error::VKMLError,
 };
 use onnx_extractor::DataType;
-use std::fmt::{Debug, Formatter, Result as FmtResult};
 
-pub struct ConcatInstruction {
-    pub sources: Vec<TensorId>,
-    pub dst: TensorId,
+#[derive(Debug)]
+pub struct Concat {
     pub dim: usize,
 }
 
-impl Debug for ConcatInstruction {
-    fn fmt(&self, f: &mut Formatter<'_>) -> FmtResult {
-        write!(
-            f,
-            "Concat(sources={:?}, dst={}, dim={})",
-            self.sources, self.dst, self.dim
-        )
-    }
-}
-
-impl Instruction for ConcatInstruction {
-    fn get_input_tensor_ids(&self) -> Vec<TensorId> {
-        self.sources.clone()
-    }
-
-    fn get_output_tensor_ids(&self) -> Vec<TensorId> {
-        vec![self.dst]
-    }
-
-    fn remap_tensor_ids(&mut self, new_inputs: &[TensorId], new_outputs: &[TensorId]) {
-        if !new_inputs.is_empty() {
-            self.sources = new_inputs.to_vec();
-        }
-
-        if !new_outputs.is_empty() {
-            self.dst = new_outputs[0];
-        }
-    }
-
-    fn select_operation(
+impl Concat {
+    pub fn select_operation(
         &self,
+        inputs: &[TensorId],
+        outputs: &[TensorId],
         target: &ComputeTarget,
         cm: &ComputeManager,
     ) -> Result<Option<Dispatch>, VKMLError> {
-        if self.sources.is_empty() {
+        let dst = outputs[0];
+        if inputs.is_empty() {
             return Err(VKMLError::Instruction("Concat has no sources".into()));
         }
 
@@ -60,14 +33,14 @@ impl Instruction for ConcatInstruction {
                 if self.dim != 1 {
                     return Ok(None);
                 }
-                let first_desc = cm.tensor_desc(self.sources[0]);
+                let first_desc = cm.tensor_desc(inputs[0]);
                 if first_desc.dims().len() != 2 || first_desc.data_type() != DataType::Float {
                     return Ok(None);
                 }
-                if cm.tensor_desc(self.dst).data_type() != DataType::Float {
+                if cm.tensor_desc(dst).data_type() != DataType::Float {
                     return Ok(None);
                 }
-                for &src_id in &self.sources {
+                for &src_id in inputs {
                     let desc = cm.tensor_desc(src_id);
                     if desc.data_type() != DataType::Float || desc.dims().len() != 2 {
                         return Ok(None);
@@ -78,26 +51,26 @@ impl Instruction for ConcatInstruction {
         }
     }
 
-    fn execute_cpu(&self, cm: &ComputeManager) {
+    pub fn execute_cpu(&self, inputs: &[TensorId], outputs: &[TensorId], cm: &ComputeManager) {
+        let dst = outputs[0];
         assert_eq!(
             self.dim, 1,
             "CPU Concat only implemented for dimension 1, got {}",
             self.dim
         );
         assert!(
-            !self.sources.is_empty(),
+            !inputs.is_empty(),
             "Concat requires at least one source tensor"
         );
 
-        // Prepare tensors and validate shapes
-        let first_source = self.sources[0];
+        let first_source = inputs[0];
         let first_desc = cm.tensor_read(first_source).desc().dims();
         assert_eq!(first_desc.len(), 2, "Concat only supports 2D tensors");
         let batch_size = first_desc[0] as usize;
 
         let mut total_features: usize = 0;
-        let mut source_features: Vec<usize> = Vec::with_capacity(self.sources.len());
-        for &src_id in &self.sources {
+        let mut source_features: Vec<usize> = Vec::with_capacity(inputs.len());
+        for &src_id in inputs {
             let src_desc = cm.tensor_read(src_id).desc().dims();
             assert_eq!(
                 src_desc.len(),
@@ -113,7 +86,7 @@ impl Instruction for ConcatInstruction {
             total_features += feat;
         }
 
-        let dst_desc = cm.tensor_read(self.dst).desc().dims();
+        let dst_desc = cm.tensor_read(dst).desc().dims();
         assert_eq!(dst_desc.len(), 2, "Destination tensor must be 2D");
         assert_eq!(
             dst_desc[0] as usize, batch_size,
@@ -124,22 +97,18 @@ impl Instruction for ConcatInstruction {
             "Destination feature size mismatch"
         );
 
-        // Copy source CPU buffers into owned Vec<u8> first so we don't hold
-        // immutable borrows on `tensor_graph` while we later need a mutable
-        // borrow for the destination tensor. Also gather each source's dims.
-        let mut owned_src_bytes: Vec<Vec<u8>> = Vec::with_capacity(self.sources.len());
-        let mut src_dims_vec: Vec<Vec<i64>> = Vec::with_capacity(self.sources.len());
-        for &src_id in &self.sources {
+        let mut owned_src_bytes: Vec<Vec<u8>> = Vec::with_capacity(inputs.len());
+        let mut src_dims_vec: Vec<Vec<i64>> = Vec::with_capacity(inputs.len());
+        for &src_id in inputs {
             let src_tensor = cm.tensor_read(src_id);
             let src_slice = src_tensor.get_cpu_memory_slice_or_panic();
             owned_src_bytes.push(src_slice.to_vec());
             src_dims_vec.push(src_tensor.desc().dims().to_vec());
         }
 
-        // Build a vector of byte-slice references that point into our owned buffers.
         let src_bytes_vec: Vec<&[u8]> = owned_src_bytes.iter().map(|v| v.as_slice()).collect();
 
-        let dst_tensor = cm.tensor_write(self.dst);
+        let dst_tensor = cm.tensor_write(dst);
         let op_datatype = dst_tensor.desc().data_type();
 
         let dst_bytes = dst_tensor.get_cpu_memory_mut_slice_or_panic();

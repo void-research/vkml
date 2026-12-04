@@ -6,12 +6,11 @@ use crate::instruction::gemm::f32_f32_f32_f32_cpu::f32_f32_f32_f32_cpu;
 use crate::utils::broadcast_strides;
 use crate::{
     ComputeManager,
-    instruction::{Dispatch, Instruction, PushConstants, VkOperation},
+    instruction::{Dispatch, PushConstants, VkOperation},
     tensor::ComputeTarget,
     tensor_graph::TensorId,
 };
 use onnx_extractor::DataType;
-use std::fmt::{Debug, Formatter, Result as FmtResult};
 
 pub static GEMM_SHADER: Shader = shader!("gemm");
 pub static GEMM_TILED_SHADER: Shader = shader!("gemm_tiled");
@@ -19,63 +18,27 @@ pub static GEMM_TILED_SHADER: Shader = shader!("gemm_tiled");
 /// GEMM (General Matrix Multiplication) instruction
 /// Computes Y = alpha * op(A) * op(B) + beta * C
 /// where op(X) is either X or X^T depending on transpose flags
-pub struct GemmInstruction {
-    pub a: TensorId,
-    pub b: TensorId,
-    pub c: Option<TensorId>,
-    pub y: TensorId,
+#[derive(Debug)]
+pub struct Gemm {
     pub alpha: f32,
     pub beta: f32,
     pub trans_a: bool,
     pub trans_b: bool,
 }
 
-impl Debug for GemmInstruction {
-    fn fmt(&self, f: &mut Formatter<'_>) -> FmtResult {
-        write!(
-            f,
-            "Gemm(a={}, b={}, c={:?}, y={}, alpha={}, beta={}, trans_a={}, trans_b={})",
-            self.a, self.b, self.c, self.y, self.alpha, self.beta, self.trans_a, self.trans_b
-        )
-    }
-}
-
-impl Instruction for GemmInstruction {
-    fn get_input_tensor_ids(&self) -> Vec<TensorId> {
-        let mut inputs = vec![self.a, self.b];
-        if let Some(c) = self.c {
-            inputs.push(c);
-        }
-        inputs
-    }
-
-    fn get_output_tensor_ids(&self) -> Vec<TensorId> {
-        vec![self.y]
-    }
-
-    fn remap_tensor_ids(&mut self, new_inputs: &[TensorId], new_outputs: &[TensorId]) {
-        if new_inputs.len() >= 2 {
-            self.a = new_inputs[0];
-            self.b = new_inputs[1];
-            if new_inputs.len() >= 3 {
-                self.c = Some(new_inputs[2]);
-            }
-        }
-
-        if !new_outputs.is_empty() {
-            self.y = new_outputs[0];
-        }
-    }
-
-    fn select_operation(
+impl Gemm {
+    pub fn select_operation(
         &self,
+        inputs: &[TensorId],
+        outputs: &[TensorId],
         target: &ComputeTarget,
         cm: &ComputeManager,
     ) -> Result<Option<Dispatch>, VKMLError> {
-        let a_desc = cm.tensor_desc(self.a);
-        let b_desc = cm.tensor_desc(self.b);
-        let y_desc = cm.tensor_desc(self.y);
-        let c_desc = self.c.map(|c| cm.tensor_desc(c));
+        let (a, b, c, y) = (inputs[0], inputs[1], inputs.get(2).copied(), outputs[0]);
+        let a_desc = cm.tensor_desc(a);
+        let b_desc = cm.tensor_desc(b);
+        let y_desc = cm.tensor_desc(y);
+        let c_desc = c.map(|c| cm.tensor_desc(c));
 
         let (m, k, n) = compute_gemm_dimensions(
             a_desc.dims(),
@@ -163,12 +126,12 @@ impl Instruction for GemmInstruction {
                     })
                     .unwrap_or((0, 0));
 
-                let has_c = self.c.is_some();
+                let has_c = c.is_some();
                 let push_constants = PushConstants::new()
-                    .buffer(self.a)
-                    .buffer(self.b)
-                    .buffer(self.c)
-                    .buffer(self.y)
+                    .buffer(a)
+                    .buffer(b)
+                    .buffer(c)
+                    .buffer(y)
                     .push(m as u32)
                     .push(k as u32)
                     .push(n as u32)
@@ -196,11 +159,12 @@ impl Instruction for GemmInstruction {
         }
     }
 
-    fn execute_cpu(&self, cm: &ComputeManager) {
-        let a_tensor = cm.tensor_read(self.a);
-        let b_tensor = cm.tensor_read(self.b);
-        let c_tensor = self.c.map(|c| cm.tensor_read(c));
-        let y_tensor = cm.tensor_write(self.y);
+    pub fn execute_cpu(&self, inputs: &[TensorId], outputs: &[TensorId], cm: &ComputeManager) {
+        let (a, b, c, y) = (inputs[0], inputs[1], inputs.get(2).copied(), outputs[0]);
+        let a_tensor = cm.tensor_read(a);
+        let b_tensor = cm.tensor_read(b);
+        let c_tensor = c.map(|c| cm.tensor_read(c));
+        let y_tensor = cm.tensor_write(y);
 
         let a_dims = a_tensor.desc().dims_usize();
         let b_dims = b_tensor.desc().dims_usize();

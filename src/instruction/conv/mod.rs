@@ -7,27 +7,21 @@ use crate::instruction::gemm::{GEMM_SHADER, GEMM_TILED_SHADER};
 use crate::utils::{OnnxAutoPad, calc_begin_and_end_pads};
 use crate::{
     instruction::{
-        Dispatch, Instruction, PushConstants, VkOperation,
-        conv::f32_f32_f32_f32_cpu::f32_f32_f32_f32_cpu,
+        Dispatch, PushConstants, VkOperation, conv::f32_f32_f32_f32_cpu::f32_f32_f32_f32_cpu,
     },
     tensor::{ComputeTarget, TensorDesc},
     tensor_graph::TensorId,
 };
 
 use onnx_extractor::DataType;
-use std::fmt::{Debug, Formatter, Result as FmtResult};
 
 pub static CONV_1D_SHADER: Shader = shader!("conv_1d");
 pub static CONV_2D_SHADER: Shader = shader!("conv_2d");
 pub static CONV_2D_TILED_SHADER: Shader = shader!("conv_2d_tiled");
 pub static CONV_3D_SHADER: Shader = shader!("conv_3d");
 
-pub struct ConvInstruction {
-    pub src: TensorId,
-    pub weights: TensorId,
-    pub bias: Option<TensorId>,
-    pub dst: TensorId,
-
+#[derive(Debug)]
+pub struct Conv {
     pub auto_pad: OnnxAutoPad,
     pub dilations: Vec<i64>,
     pub group: i64,
@@ -36,7 +30,7 @@ pub struct ConvInstruction {
     pub strides: Vec<i64>,
 }
 
-impl ConvInstruction {
+impl Conv {
     fn compute_pads(&self, src_desc: &TensorDesc) -> Vec<i64> {
         let (pb, _pe) = calc_begin_and_end_pads(
             self.auto_pad.clone(),
@@ -48,66 +42,18 @@ impl ConvInstruction {
         );
         pb
     }
-}
 
-impl Debug for ConvInstruction {
-    fn fmt(&self, f: &mut Formatter<'_>) -> FmtResult {
-        write!(
-            f,
-            "Conv(src={}, weights={}, bias={:?}, dst={}, auto_pad={:?}, dilations={:?}, group={:?}, kernel_shape={:?}, pads={:?}, strides={:?})",
-            self.src,
-            self.weights,
-            self.bias,
-            self.dst,
-            self.auto_pad,
-            self.dilations,
-            self.group,
-            self.kernel_shape,
-            self.pads,
-            self.strides
-        )
-    }
-}
-
-impl Instruction for ConvInstruction {
-    fn get_input_tensor_ids(&self) -> Vec<TensorId> {
-        let mut inputs = vec![self.src, self.weights];
-        if let Some(bias) = self.bias {
-            inputs.push(bias);
-        }
-        inputs
-    }
-
-    fn get_output_tensor_ids(&self) -> Vec<TensorId> {
-        vec![self.dst]
-    }
-
-    fn remap_tensor_ids(&mut self, new_inputs: &[TensorId], new_outputs: &[TensorId]) {
-        if !new_inputs.is_empty() {
-            self.src = new_inputs[0];
-        }
-
-        if new_inputs.len() > 1 {
-            self.weights = new_inputs[1];
-        }
-
-        if new_inputs.len() > 2 && self.bias.is_some() {
-            self.bias = Some(new_inputs[2]);
-        }
-
-        if !new_outputs.is_empty() {
-            self.dst = new_outputs[0];
-        }
-    }
-
-    fn select_operation(
+    pub fn select_operation(
         &self,
+        inputs: &[TensorId],
+        outputs: &[TensorId],
         target: &ComputeTarget,
         cm: &ComputeManager,
     ) -> Result<Option<Dispatch>, VKMLError> {
-        let src_desc = cm.tensor_desc(self.src);
-        let weights_desc = cm.tensor_desc(self.weights);
-        let dst_desc = cm.tensor_desc(self.dst);
+        let (src, weights, bias, dst) = (inputs[0], inputs[1], inputs.get(2).copied(), outputs[0]);
+        let src_desc = cm.tensor_desc(src);
+        let weights_desc = cm.tensor_desc(weights);
+        let dst_desc = cm.tensor_desc(dst);
 
         let spatial_rank = src_desc.ndim().saturating_sub(2);
         if !(1..=3).contains(&spatial_rank) {
@@ -126,7 +72,7 @@ impl Instruction for ConvInstruction {
                     return Ok(None);
                 }
 
-                if let Some(bias_id) = self.bias
+                if let Some(bias_id) = bias
                     && cm.tensor_desc(bias_id).data_type() != DataType::Float
                 {
                     return Ok(None);
@@ -152,7 +98,7 @@ impl Instruction for ConvInstruction {
                     return Ok(None);
                 }
 
-                if let Some(bias_id) = self.bias
+                if let Some(bias_id) = bias
                     && cm.tensor_desc(bias_id).data_type() != dtype
                 {
                     return Ok(None);
@@ -174,10 +120,10 @@ impl Instruction for ConvInstruction {
                         };
 
                         let pc_values = PushConstants::new()
-                            .buffer(self.src)
-                            .buffer(self.weights)
-                            .buffer(self.dst)
-                            .buffer(self.bias)
+                            .buffer(src)
+                            .buffer(weights)
+                            .buffer(dst)
+                            .buffer(bias)
                             .push(src_dims[0] as u32)
                             .push(src_dims[1] as u32)
                             .push(dst_dims[1] as u32)
@@ -188,7 +134,7 @@ impl Instruction for ConvInstruction {
                             .push(self.dilations.first().copied().unwrap_or(1) as u32)
                             .push(pb.first().copied().unwrap_or(0) as u32)
                             .push(self.group as u32)
-                            .push(if self.bias.is_some() { 1u32 } else { 0u32 });
+                            .push(if bias.is_some() { 1u32 } else { 0u32 });
 
                         let total = (src_dims[0] as u32) * (dst_dims[1] as u32) * output_len;
                         (
@@ -236,13 +182,13 @@ impl Instruction for ConvInstruction {
                         if is_1x1_direct_gemm {
                             let m = out_c;
                             let n = s_total;
-                            let has_bias = self.bias.is_some();
+                            let has_bias = bias.is_some();
 
                             let pc_values = PushConstants::new()
-                                .buffer(self.weights)
-                                .buffer(self.src)
-                                .buffer(self.bias)
-                                .buffer(self.dst)
+                                .buffer(weights)
+                                .buffer(src)
+                                .buffer(bias)
+                                .buffer(dst)
                                 .push(m)
                                 .push(k_total)
                                 .push(n)
@@ -290,10 +236,10 @@ impl Instruction for ConvInstruction {
                                 gpu.optimal_tiled_matrix_size(out_c, s_total, bytes_per_thread);
 
                             let pc_values = PushConstants::new()
-                                .buffer(self.src)
-                                .buffer(self.weights)
-                                .buffer(self.dst)
-                                .buffer(self.bias)
+                                .buffer(src)
+                                .buffer(weights)
+                                .buffer(dst)
+                                .buffer(bias)
                                 .push(batch)
                                 .push(in_c)
                                 .push(out_c)
@@ -311,7 +257,7 @@ impl Instruction for ConvInstruction {
                                 .push(pad_w)
                                 .push(k_total)
                                 .push(s_total)
-                                .push(if self.bias.is_some() { 1u32 } else { 0u32 });
+                                .push(if bias.is_some() { 1u32 } else { 0u32 });
 
                             (
                                 &CONV_2D_TILED_SHADER,
@@ -321,10 +267,10 @@ impl Instruction for ConvInstruction {
                             )
                         } else {
                             let pc_values = PushConstants::new()
-                                .buffer(self.src)
-                                .buffer(self.weights)
-                                .buffer(self.dst)
-                                .buffer(self.bias)
+                                .buffer(src)
+                                .buffer(weights)
+                                .buffer(dst)
+                                .buffer(bias)
                                 .push(batch)
                                 .push(in_c)
                                 .push(out_c)
@@ -341,7 +287,7 @@ impl Instruction for ConvInstruction {
                                 .push(pad_h)
                                 .push(pad_w)
                                 .push(self.group as u32)
-                                .push(if self.bias.is_some() { 1u32 } else { 0u32 });
+                                .push(if bias.is_some() { 1u32 } else { 0u32 });
 
                             let batch_nm = batch * out_c;
                             (
@@ -354,10 +300,10 @@ impl Instruction for ConvInstruction {
                     }
                     3 => {
                         let pc_values = PushConstants::new()
-                            .buffer(self.src)
-                            .buffer(self.weights)
-                            .buffer(self.dst)
-                            .buffer(self.bias)
+                            .buffer(src)
+                            .buffer(weights)
+                            .buffer(dst)
+                            .buffer(bias)
                             .push(src_dims[0] as u32)
                             .push(src_dims[1] as u32)
                             .push(dst_dims[1] as u32)
@@ -380,7 +326,7 @@ impl Instruction for ConvInstruction {
                             .push(pb.get(1).copied().unwrap_or(0) as u32)
                             .push(pb.get(2).copied().unwrap_or(0) as u32)
                             .push(self.group as u32)
-                            .push(if self.bias.is_some() { 1u32 } else { 0u32 });
+                            .push(if bias.is_some() { 1u32 } else { 0u32 });
 
                         let out_w = dst_dims[4] as u32;
                         let out_h = dst_dims[3] as u32;
@@ -411,12 +357,13 @@ impl Instruction for ConvInstruction {
         }
     }
 
-    fn execute_cpu(&self, cm: &ComputeManager) {
+    pub fn execute_cpu(&self, inputs: &[TensorId], outputs: &[TensorId], cm: &ComputeManager) {
+        let (src, weights, bias, dst) = (inputs[0], inputs[1], inputs.get(2).copied(), outputs[0]);
         // Acquire read guards and extract copies of metadata and input bytes so we can
         // drop the read guards before taking a mutable write guard on dst.
-        let src_guard = cm.tensor_read(self.src);
-        let weights_guard = cm.tensor_read(self.weights);
-        let bias_guard_opt = self.bias.map(|bid| cm.tensor_read(bid));
+        let src_guard = cm.tensor_read(src);
+        let weights_guard = cm.tensor_read(weights);
+        let bias_guard_opt = bias.map(|bid| cm.tensor_read(bid));
 
         let src_desc = src_guard.desc();
         let weight_desc = weights_guard.desc();
@@ -427,7 +374,7 @@ impl Instruction for ConvInstruction {
             .map(|t| t.get_cpu_memory_slice_or_panic().to_vec());
 
         // Obtain dst as mutable write guard
-        let dst_tensor = cm.tensor_write(self.dst);
+        let dst_tensor = cm.tensor_write(dst);
         let dst_desc = dst_tensor.desc().clone();
 
         // Get raw bytes as slices referencing our copied vecs

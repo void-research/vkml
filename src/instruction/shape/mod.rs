@@ -1,56 +1,28 @@
 use crate::VKMLError;
 use crate::gpu::shader::{Shader, shader};
-use crate::instruction::{Dispatch, Instruction, PushConstants, VkOperation};
+use crate::instruction::{Dispatch, PushConstants, VkOperation};
 use crate::tensor::{ComputeTarget, TensorDesc};
 use crate::{ComputeManager, tensor_graph::TensorId};
 use onnx_extractor::DataType;
-use std::fmt::{Debug, Formatter, Result as FmtResult};
 
 pub static SHADER: Shader = shader!("shape", [Int64]);
 
-pub struct ShapeInstruction {
-    pub src: TensorId,
-    pub dst: TensorId,
-    // Optional slicing attributes
+#[derive(Debug)]
+pub struct Shape {
     pub start: Option<i64>,
     pub end: Option<i64>,
 }
 
-impl Debug for ShapeInstruction {
-    fn fmt(&self, f: &mut Formatter<'_>) -> FmtResult {
-        write!(
-            f,
-            "Shape(src={}, dst={}, start={:?}, end={:?})",
-            self.src, self.dst, self.start, self.end
-        )
-    }
-}
-
-impl Instruction for ShapeInstruction {
-    fn get_input_tensor_ids(&self) -> Vec<TensorId> {
-        vec![self.src]
-    }
-
-    fn get_output_tensor_ids(&self) -> Vec<TensorId> {
-        vec![self.dst]
-    }
-
-    fn remap_tensor_ids(&mut self, new_inputs: &[TensorId], new_outputs: &[TensorId]) {
-        if !new_inputs.is_empty() {
-            self.src = new_inputs[0];
-        }
-
-        if !new_outputs.is_empty() {
-            self.dst = new_outputs[0];
-        }
-    }
-
-    fn select_operation(
+impl Shape {
+    pub fn select_operation(
         &self,
+        inputs: &[TensorId],
+        outputs: &[TensorId],
         target: &ComputeTarget,
         cm: &ComputeManager,
     ) -> Result<Option<Dispatch>, VKMLError> {
-        let dst_desc = cm.tensor_desc(self.dst);
+        let (src, dst) = (inputs[0], outputs[0]);
+        let dst_desc = cm.tensor_desc(dst);
         let dst_dtype = dst_desc.data_type();
 
         if dst_dtype != DataType::Int64 {
@@ -66,7 +38,7 @@ impl Instruction for ShapeInstruction {
                     return Ok(None);
                 };
 
-                let src_desc = cm.tensor_desc(self.src);
+                let src_desc = cm.tensor_desc(src);
                 let rank = src_desc.ndim() as i64;
 
                 let start = match self.start {
@@ -110,7 +82,7 @@ impl Instruction for ShapeInstruction {
                     local_size,
                     work_size: [slice_len as u32, 1, 1],
                     push_constants: PushConstants::new()
-                        .buffer(self.dst)
+                        .buffer(dst)
                         .push(slice_len as u32)
                         .push(start as u32)
                         .push(dims_lo)
@@ -121,12 +93,11 @@ impl Instruction for ShapeInstruction {
         }
     }
 
-    fn execute_cpu(&self, cm: &ComputeManager) {
-        // Read input tensor descriptor
-        let src_desc = cm.tensor_read(self.src).desc().clone();
+    pub fn execute_cpu(&self, inputs: &[TensorId], outputs: &[TensorId], cm: &ComputeManager) {
+        let (src, dst) = (inputs[0], outputs[0]);
+        let src_desc = cm.tensor_read(src).desc().clone();
         let rank = src_desc.ndim() as i64;
 
-        // Apply ONNX semantics for start/end
         let mut start = self.start.unwrap_or(0);
         let mut end = self.end.unwrap_or(rank);
 
@@ -137,29 +108,15 @@ impl Instruction for ShapeInstruction {
             end += rank;
         }
 
-        // Clamp
-        if start < 0 {
-            start = 0;
-        }
-        if start > rank {
-            start = rank;
-        }
+        start = start.clamp(0, rank);
+        end = end.clamp(0, rank);
 
-        if end < 0 {
-            end = 0;
-        }
-        if end > rank {
-            end = rank;
-        }
-
-        // Determine slice
         let slice_len = if start >= end {
             0usize
         } else {
             (end - start) as usize
         };
 
-        // Build output shape values
         let mut out_vals: Vec<i64> = Vec::with_capacity(slice_len);
         if slice_len > 0 {
             let dims = src_desc.dims();
@@ -170,29 +127,24 @@ impl Instruction for ShapeInstruction {
             }
         }
 
-        // Update destination descriptor to 1D int64 tensor with length slice_len
-        {
-            let dst_t = cm.tensor_write(self.dst);
-            *dst_t.desc_mut() = TensorDesc::new(vec![slice_len as i64], DataType::Int64);
+        let dst_t = cm.tensor_write(dst);
+        *dst_t.desc_mut() = TensorDesc::new(vec![slice_len as i64], DataType::Int64);
 
-            // Write values into CPU buffer (little-endian)
-            let dst_bytes = dst_t.get_cpu_memory_mut_slice_or_panic();
-            // Ensure size matches expected
-            let expected = slice_len.saturating_mul(8);
-            if dst_bytes.len() != expected {
-                panic!(
-                    "Shape: destination buffer size {} does not match expected {}",
-                    dst_bytes.len(),
-                    expected
-                );
-            }
+        let dst_bytes = dst_t.get_cpu_memory_mut_slice_or_panic();
+        let expected = slice_len.saturating_mul(8);
+        if dst_bytes.len() != expected {
+            panic!(
+                "Shape: destination buffer size {} does not match expected {}",
+                dst_bytes.len(),
+                expected
+            );
+        }
 
-            let mut off = 0usize;
-            for &val in &out_vals {
-                let be = val.to_le_bytes();
-                dst_bytes[off..off + 8].copy_from_slice(&be);
-                off += 8;
-            }
+        let mut off = 0usize;
+        for &val in &out_vals {
+            let be = val.to_le_bytes();
+            dst_bytes[off..off + 8].copy_from_slice(&be);
+            off += 8;
         }
     }
 }

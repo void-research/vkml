@@ -5,22 +5,18 @@ use crate::VKMLError;
 use crate::gpu::shader::{Shader, shader};
 use crate::utils::{OnnxAutoPad, calc_begin_and_end_pads};
 use crate::{
-    instruction::{
-        Dispatch, Instruction, PushConstants, VkOperation, maxpool::f32_f32_cpu::f32_f32_cpu,
-    },
+    instruction::{Dispatch, PushConstants, VkOperation, maxpool::f32_f32_cpu::f32_f32_cpu},
     tensor::{ComputeTarget, TensorDesc},
     tensor_graph::TensorId,
 };
 use onnx_extractor::DataType;
-use std::fmt::{Debug, Formatter, Result as FmtResult};
 
 pub static MAXPOOL_1D_SHADER: Shader = shader!("maxpool_1d");
 pub static MAXPOOL_2D_SHADER: Shader = shader!("maxpool_2d");
 pub static MAXPOOL_3D_SHADER: Shader = shader!("maxpool_3d");
 
-pub struct MaxPoolInstruction {
-    pub src: TensorId,
-    pub dst: TensorId,
+#[derive(Debug)]
+pub struct MaxPool {
     pub auto_pad: OnnxAutoPad,
     pub dilations: Vec<i64>,
     pub kernel_shape: Vec<i64>,
@@ -29,7 +25,7 @@ pub struct MaxPoolInstruction {
     pub ceil_mode: bool,
 }
 
-impl MaxPoolInstruction {
+impl MaxPool {
     fn compute_pads(&self, src_desc: &TensorDesc) -> Vec<i64> {
         let (pb, _pe) = calc_begin_and_end_pads(
             self.auto_pad.clone(),
@@ -41,50 +37,17 @@ impl MaxPoolInstruction {
         );
         pb
     }
-}
 
-impl Debug for MaxPoolInstruction {
-    fn fmt(&self, f: &mut Formatter<'_>) -> FmtResult {
-        write!(
-            f,
-            "MaxPool(src={}, dst={}, kernel={:?}, strides={:?}, pads={:?}, dilations={:?}, auto_pad={:?}, ceil_mode={})",
-            self.src,
-            self.dst,
-            self.kernel_shape,
-            self.strides,
-            self.pads,
-            self.dilations,
-            self.auto_pad,
-            self.ceil_mode
-        )
-    }
-}
-
-impl Instruction for MaxPoolInstruction {
-    fn get_input_tensor_ids(&self) -> Vec<TensorId> {
-        vec![self.src]
-    }
-
-    fn get_output_tensor_ids(&self) -> Vec<TensorId> {
-        vec![self.dst]
-    }
-
-    fn remap_tensor_ids(&mut self, new_inputs: &[TensorId], new_outputs: &[TensorId]) {
-        if !new_inputs.is_empty() {
-            self.src = new_inputs[0];
-        }
-        if !new_outputs.is_empty() {
-            self.dst = new_outputs[0];
-        }
-    }
-
-    fn select_operation(
+    pub fn select_operation(
         &self,
+        inputs: &[TensorId],
+        outputs: &[TensorId],
         target: &ComputeTarget,
         cm: &ComputeManager,
     ) -> Result<Option<Dispatch>, VKMLError> {
-        let src_desc = cm.tensor_desc(self.src);
-        let dst_desc = cm.tensor_desc(self.dst);
+        let (src, dst) = (inputs[0], outputs[0]);
+        let src_desc = cm.tensor_desc(src);
+        let dst_desc = cm.tensor_desc(dst);
         let spatial_rank = src_desc.ndim().saturating_sub(2);
         if !(1..=3).contains(&spatial_rank) {
             return Err(VKMLError::Instruction(format!(
@@ -127,8 +90,8 @@ impl Instruction for MaxPoolInstruction {
                         };
 
                         let pc = PushConstants::new()
-                            .buffer(self.src)
-                            .buffer(self.dst)
+                            .buffer(src)
+                            .buffer(dst)
                             .push(src_dims[0] as u32)
                             .push(src_dims[1] as u32)
                             .push(input_len)
@@ -148,8 +111,8 @@ impl Instruction for MaxPoolInstruction {
                     }
                     2 => {
                         let pc = PushConstants::new()
-                            .buffer(self.src)
-                            .buffer(self.dst)
+                            .buffer(src)
+                            .buffer(dst)
                             .push(src_dims[0] as u32)
                             .push(src_dims[1] as u32)
                             .push(src_dims[2] as u32)
@@ -178,8 +141,8 @@ impl Instruction for MaxPoolInstruction {
                     }
                     3 => {
                         let pc = PushConstants::new()
-                            .buffer(self.src)
-                            .buffer(self.dst)
+                            .buffer(src)
+                            .buffer(dst)
                             .push(src_dims[0] as u32)
                             .push(src_dims[1] as u32)
                             .push(src_dims[2] as u32)
@@ -230,13 +193,13 @@ impl Instruction for MaxPoolInstruction {
         }
     }
 
-    fn execute_cpu(&self, cm: &ComputeManager) {
-        // Acquire read guard and dst write guard
-        let src_guard = cm.tensor_read(self.src);
+    pub fn execute_cpu(&self, inputs: &[TensorId], outputs: &[TensorId], cm: &ComputeManager) {
+        let (src, dst) = (inputs[0], outputs[0]);
+        let src_guard = cm.tensor_read(src);
         let src_desc = src_guard.desc();
         let src_bytes = src_guard.get_cpu_memory_slice_or_panic();
 
-        let dst_guard = cm.tensor_write(self.dst);
+        let dst_guard = cm.tensor_write(dst);
         let dst_desc = dst_guard.desc().clone();
         let dst_ptr = dst_guard.get_cpu_memory_mut_slice_or_panic();
 

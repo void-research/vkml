@@ -6,57 +6,30 @@ use crate::gpu::shader::{Shader, shader};
 use crate::instruction::expand::f32_f32_cpu::f32_f32_cpu;
 use crate::utils::math::broadcast_strides;
 use crate::{
-    instruction::{Dispatch, Instruction, PushConstants, VkOperation},
+    instruction::{Dispatch, PushConstants, VkOperation},
     tensor::ComputeTarget,
     tensor_graph::TensorId,
 };
 use onnx_extractor::DataType;
-use std::fmt::{Debug, Formatter, Result as FmtResult};
 
 pub static SHADER: Shader = shader!("expand");
 
-pub struct ExpandInstruction {
-    pub src: TensorId,
-    pub dst: TensorId,
+#[derive(Debug)]
+pub struct Expand {
     pub shape_values: Vec<i64>,
 }
 
-impl Debug for ExpandInstruction {
-    fn fmt(&self, f: &mut Formatter<'_>) -> FmtResult {
-        write!(
-            f,
-            "Expand(src={}, dst={}, shape={:?})",
-            self.src, self.dst, self.shape_values
-        )
-    }
-}
-
-impl Instruction for ExpandInstruction {
-    fn get_input_tensor_ids(&self) -> Vec<TensorId> {
-        vec![self.src]
-    }
-
-    fn get_output_tensor_ids(&self) -> Vec<TensorId> {
-        vec![self.dst]
-    }
-
-    fn remap_tensor_ids(&mut self, new_inputs: &[TensorId], new_outputs: &[TensorId]) {
-        if !new_inputs.is_empty() {
-            self.src = new_inputs[0];
-        }
-
-        if !new_outputs.is_empty() {
-            self.dst = new_outputs[0];
-        }
-    }
-
-    fn select_operation(
+impl Expand {
+    pub fn select_operation(
         &self,
+        inputs: &[TensorId],
+        outputs: &[TensorId],
         target: &ComputeTarget,
         cm: &ComputeManager,
     ) -> Result<Option<Dispatch>, VKMLError> {
-        let src_desc = cm.tensor_desc(self.src);
-        let dst_desc = cm.tensor_desc(self.dst);
+        let (src, dst) = (inputs[0], outputs[0]);
+        let src_desc = cm.tensor_desc(src);
+        let dst_desc = cm.tensor_desc(dst);
         let dst_dims = dst_desc.dims();
         let dst_dtype = dst_desc.data_type();
 
@@ -100,8 +73,8 @@ impl Instruction for ExpandInstruction {
                     local_size,
                     work_size: [num_elements, 1, 1],
                     push_constants: PushConstants::new()
-                        .buffer(self.src)
-                        .buffer(self.dst)
+                        .buffer(src)
+                        .buffer(dst)
                         .push(num_elements)
                         .push(rank)
                         .push(dims_arr)
@@ -120,27 +93,23 @@ impl Instruction for ExpandInstruction {
         }
     }
 
-    fn execute_cpu(&self, cm: &ComputeManager) {
-        let src_tensor = cm.tensor_read(self.src);
-        let dst_tensor = cm.tensor_write(self.dst);
+    pub fn execute_cpu(&self, inputs: &[TensorId], outputs: &[TensorId], cm: &ComputeManager) {
+        let (src, dst) = (inputs[0], outputs[0]);
+        let src_tensor = cm.tensor_read(src);
+        let dst_tensor = cm.tensor_write(dst);
 
         let src_dims = src_tensor.desc().dims();
         let dst_dims = dst_tensor.desc().dims().to_vec();
 
-        // Verify that the expand is valid
-        // According to ONNX spec, dimensions are right-aligned
-        // Two corresponding dimensions must have the same value, or one of them is equal to 1
         let src_rank = src_dims.len();
         let dst_rank = dst_dims.len();
 
-        // Pad src_dims on the left to match dst_rank
         let mut padded_src_dims = vec![1; dst_rank];
         let offset = dst_rank.saturating_sub(src_rank);
         for (i, &dim) in src_dims.iter().enumerate() {
             padded_src_dims[offset + i] = dim;
         }
 
-        // Verify broadcast compatibility
         for i in 0..dst_rank {
             let src_dim = padded_src_dims[i];
             let dst_dim = dst_dims[i];
@@ -152,7 +121,6 @@ impl Instruction for ExpandInstruction {
             }
         }
 
-        // Calculate broadcast strides
         let strides_src = broadcast_strides(src_dims, &dst_dims);
 
         let src_dtype = src_tensor.desc().data_type();

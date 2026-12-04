@@ -15,7 +15,7 @@ pub fn parse_onnx_model(
 ) -> Result<(TensorGraph, Vec<Initialiser>), VKMLError> {
     let mut tensor_descs = Vec::new();
     let mut initialisers = Vec::new();
-    let mut operations: Vec<Box<dyn Instruction>> = Vec::new();
+    let mut operations: Vec<Instruction> = Vec::new();
     let mut tensor_name_to_id: HashMap<String, TensorId> = HashMap::new();
 
     let mut memory_requirements = 0;
@@ -99,7 +99,7 @@ fn convert_onnx_operation_to_instruction(
     tensor_map: &HashMap<String, TensorId>,
     initialisers: &[Initialiser],
     tensor_descs: &[TensorDesc],
-) -> Result<Box<dyn Instruction>, VKMLError> {
+) -> Result<Instruction, VKMLError> {
     // Resolve tensor names to IDs
     let input_ids = onnx_op
         .inputs()
@@ -130,11 +130,11 @@ fn convert_onnx_operation_to_instruction(
         .collect::<Result<Vec<TensorId>, VKMLError>>()?;
 
     match onnx_op.op_type() {
-        "MatMul" => Ok(Box::new(MatMulInstruction {
-            src1: input_ids[0],
-            src2: input_ids[1],
-            dst: output_ids[0],
-        })),
+        "MatMul" => Ok(Instruction {
+            inputs: vec![input_ids[0], input_ids[1]],
+            outputs: vec![output_ids[0]],
+            op: Op::MatMul,
+        }),
         "Gemm" => {
             // GEMM: General Matrix Multiplication
             // Y = alpha * A' * B' + beta * C
@@ -168,19 +168,21 @@ fn convert_onnx_operation_to_instruction(
                 .unwrap_or(0)
                 != 0;
 
-            // C is optional - check if we have 3 inputs
-            let c_id = input_ids.get(2).copied();
+            let mut inputs = vec![input_ids[0], input_ids[1]];
+            if let Some(&c_id) = input_ids.get(2) {
+                inputs.push(c_id);
+            }
 
-            Ok(Box::new(GemmInstruction {
-                a: input_ids[0],  // A
-                b: input_ids[1],  // B
-                c: c_id,          // C (optional)
-                y: output_ids[0], // Y
-                alpha,
-                beta,
-                trans_a,
-                trans_b,
-            }))
+            Ok(Instruction {
+                inputs,
+                outputs: vec![output_ids[0]],
+                op: Op::Gemm(Gemm {
+                    alpha,
+                    beta,
+                    trans_a,
+                    trans_b,
+                }),
+            })
         }
         "Concat" => {
             let axis = if let Some(a) = onnx_op.attributes().get("axis") {
@@ -191,11 +193,11 @@ fn convert_onnx_operation_to_instruction(
                 0usize
             };
 
-            Ok(Box::new(ConcatInstruction {
-                sources: input_ids,
-                dst: output_ids[0],
-                dim: axis,
-            }))
+            Ok(Instruction {
+                inputs: input_ids,
+                outputs: vec![output_ids[0]],
+                op: Op::Concat(Concat { dim: axis }),
+            })
         }
         "Reshape" => {
             let shape_id = input_ids[1];
@@ -205,51 +207,56 @@ fn convert_onnx_operation_to_instruction(
                 .attributes()
                 .get("allowzero")
                 .and_then(|a| a.as_int());
-            Ok(Box::new(ReshapeInstruction {
-                src: input_ids[0],
-                dst: output_ids[0],
-                shape_values: shape_vec,
-                allowzero,
-            }))
+            Ok(Instruction {
+                inputs: vec![input_ids[0]],
+                outputs: vec![output_ids[0]],
+                op: Op::Reshape(Reshape {
+                    shape_values: shape_vec,
+                    allowzero,
+                }),
+            })
         }
         "Expand" => {
             let shape_id = input_ids[1];
             let shape_vec = initialiser_to_i64_vec(&initialisers[shape_id], "Expand")?;
 
-            Ok(Box::new(ExpandInstruction {
-                src: input_ids[0],
-                dst: output_ids[0],
-                shape_values: shape_vec,
-            }))
+            Ok(Instruction {
+                inputs: vec![input_ids[0]],
+                outputs: vec![output_ids[0]],
+                op: Op::Expand(Expand {
+                    shape_values: shape_vec,
+                }),
+            })
         }
         "Shape" => {
             // optional attributes 'start' and 'end'
             let start = onnx_op.attributes().get("start").and_then(|a| a.as_int());
             let end = onnx_op.attributes().get("end").and_then(|a| a.as_int());
 
-            Ok(Box::new(ShapeInstruction {
-                src: input_ids[0],
-                dst: output_ids[0],
-                start,
-                end,
-            }))
+            Ok(Instruction {
+                inputs: vec![input_ids[0]],
+                outputs: vec![output_ids[0]],
+                op: Op::Shape(Shape { start, end }),
+            })
         }
-        "Sigmoid" => Ok(Box::new(SigmoidInstruction {
-            src: input_ids[0],
-            dst: output_ids[0],
-        })),
+        "Sigmoid" => Ok(Instruction {
+            inputs: vec![input_ids[0]],
+            outputs: vec![output_ids[0]],
+            op: Op::Sigmoid,
+        }),
         "Softmax" => {
             let axis = onnx_op.attributes().get("axis").and_then(|a| a.as_int());
-            Ok(Box::new(SoftmaxInstruction {
-                src: input_ids[0],
-                dst: output_ids[0],
-                axis,
-            }))
+            Ok(Instruction {
+                inputs: vec![input_ids[0]],
+                outputs: vec![output_ids[0]],
+                op: Op::Softmax(Softmax { axis }),
+            })
         }
-        "Identity" => Ok(Box::new(IdentityInstruction {
-            src: input_ids[0],
-            dst: output_ids[0],
-        })),
+        "Identity" => Ok(Instruction {
+            inputs: vec![input_ids[0]],
+            outputs: vec![output_ids[0]],
+            op: Op::Identity,
+        }),
         "MaxPool" => {
             // Parse attributes similar to Conv: kernel_shape, pads, strides, dilations, auto_pad, ceil_mode
             let strides = onnx_op
@@ -290,16 +297,18 @@ fn convert_onnx_operation_to_instruction(
                 .map(|i| i != 0)
                 .unwrap_or(false);
 
-            Ok(Box::new(MaxPoolInstruction {
-                src: input_ids[0],
-                dst: output_ids[0],
-                auto_pad,
-                dilations,
-                kernel_shape,
-                pads,
-                strides,
-                ceil_mode,
-            }))
+            Ok(Instruction {
+                inputs: vec![input_ids[0]],
+                outputs: vec![output_ids[0]],
+                op: Op::MaxPool(MaxPool {
+                    auto_pad,
+                    dilations,
+                    kernel_shape,
+                    pads,
+                    strides,
+                    ceil_mode,
+                }),
+            })
         }
         "ReduceMean" => {
             let keepdims = onnx_op
@@ -323,48 +332,51 @@ fn convert_onnx_operation_to_instruction(
                 None
             };
 
-            Ok(Box::new(ReduceMeanInstruction {
-                src: input_ids[0],
-                axes,
-                keepdims,
-                noop_with_empty_axes,
-                dst: output_ids[0],
-            }))
+            Ok(Instruction {
+                inputs: vec![input_ids[0]],
+                outputs: vec![output_ids[0]],
+                op: Op::ReduceMean(ReduceMean {
+                    axes,
+                    keepdims,
+                    noop_with_empty_axes,
+                }),
+            })
         }
-        "Add" => Ok(Box::new(AddInstruction {
-            src1: input_ids[0],
-            src2: input_ids[1],
-            dst: output_ids[0],
-        })),
-        "Sub" => Ok(Box::new(SubInstruction {
-            src1: input_ids[0],
-            src2: input_ids[1],
-            dst: output_ids[0],
-        })),
-        "Mul" => Ok(Box::new(MulInstruction {
-            src1: input_ids[0],
-            src2: input_ids[1],
-            dst: output_ids[0],
-        })),
-        "Div" => Ok(Box::new(DivInstruction {
-            src1: input_ids[0],
-            src2: input_ids[1],
-            dst: output_ids[0],
-        })),
-        "Max" => Ok(Box::new(MaxInstruction {
-            src1: input_ids[0],
-            src2: input_ids[1],
-            dst: output_ids[0],
-        })),
-        "Min" => Ok(Box::new(MinInstruction {
-            src1: input_ids[0],
-            src2: input_ids[1],
-            dst: output_ids[0],
-        })),
-        "Relu" => Ok(Box::new(ReLUInstruction {
-            src: input_ids[0],
-            dst: output_ids[0],
-        })),
+        "Add" => Ok(Instruction {
+            inputs: vec![input_ids[0], input_ids[1]],
+            outputs: vec![output_ids[0]],
+            op: Op::Add,
+        }),
+        "Sub" => Ok(Instruction {
+            inputs: vec![input_ids[0], input_ids[1]],
+            outputs: vec![output_ids[0]],
+            op: Op::Sub,
+        }),
+        "Mul" => Ok(Instruction {
+            inputs: vec![input_ids[0], input_ids[1]],
+            outputs: vec![output_ids[0]],
+            op: Op::Mul,
+        }),
+        "Div" => Ok(Instruction {
+            inputs: vec![input_ids[0], input_ids[1]],
+            outputs: vec![output_ids[0]],
+            op: Op::Div,
+        }),
+        "Max" => Ok(Instruction {
+            inputs: vec![input_ids[0], input_ids[1]],
+            outputs: vec![output_ids[0]],
+            op: Op::Max,
+        }),
+        "Min" => Ok(Instruction {
+            inputs: vec![input_ids[0], input_ids[1]],
+            outputs: vec![output_ids[0]],
+            op: Op::Min,
+        }),
+        "Relu" => Ok(Instruction {
+            inputs: vec![input_ids[0]],
+            outputs: vec![output_ids[0]],
+            op: Op::ReLU,
+        }),
         "Conv" => {
             let weights = input_ids[1];
 
@@ -440,18 +452,23 @@ fn convert_onnx_operation_to_instruction(
                 pads = pv;
             }
 
-            Ok(Box::new(ConvInstruction {
-                src: input_ids[0],
-                weights,
-                bias: input_ids.get(2).copied(),
-                dst: output_ids[0],
-                auto_pad: auto_pad_val,
-                dilations,
-                group: groups,
-                kernel_shape,
-                pads,
-                strides,
-            }))
+            let mut inputs = vec![input_ids[0], weights];
+            if let Some(&bias) = input_ids.get(2) {
+                inputs.push(bias);
+            }
+
+            Ok(Instruction {
+                inputs,
+                outputs: vec![output_ids[0]],
+                op: Op::Conv(Conv {
+                    auto_pad: auto_pad_val,
+                    dilations,
+                    group: groups,
+                    kernel_shape,
+                    pads,
+                    strides,
+                }),
+            })
         }
         unsupported => Err(VKMLError::OnnxImporter(format!(
             "Operation '{}' is not implemented",

@@ -35,7 +35,10 @@ struct ChunkTask<'scope, 'env> {
     state: &'scope ExecutionState<'scope, 'env>,
 }
 
-fn execute_chunk(chunk: &ExecutionChunk, compute_manager: &ComputeManager) -> Result<(), VKMLError> {
+fn execute_chunk(
+    chunk: &ExecutionChunk,
+    compute_manager: &ComputeManager,
+) -> Result<(), VKMLError> {
     match &chunk.execution {
         Executor::Gpu {
             gpu,
@@ -95,7 +98,7 @@ fn run_dag<'scope, 'env>(
     // SAFETY: `_wait` is declared after `tasks` and `state`, so `scope.wait()`
     // finishes before either is dropped (including on unwind). Neither `state`
     // nor `tasks` is moved or mutably accessed while tasks can run.
-    let state_ref: &'scope ExecutionState<'scope, 'env> = unsafe { &*(&raw const state) };
+    let state_ref: &'scope ExecutionState<'scope, 'env> = unsafe { &*ptr::from_ref(&state) };
     let tasks: Box<[ChunkTask<'scope, 'env>]> = (0..plan.chunks.len())
         .map(|chunk_id| ChunkTask {
             chunk_id,

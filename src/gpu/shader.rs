@@ -16,7 +16,7 @@ macro_rules! shader {
         $crate::gpu::shader::ShaderVariant {
             dtype: onnx_extractor::DataType::$dtype,
             spv: include_bytes!(concat!(
-                env!("OUT_DIR"),
+                env!("VKML_SHADER_DIR"),
                 "/",
                 $name,
                 "_",
@@ -26,18 +26,18 @@ macro_rules! shader {
         }
     };
 
-    // Standard IArithmetic types
+    // Standard IArithmetic types (kept in sync with build.rs and Gpu::supports_dtype)
     ($name:literal) => {
         $crate::shader!($name, [
-            Float, Float16, Double,
-            Int8, Uint8, Int16, Uint16,
+            Float, Float16,
+            Int16, Uint16,
             Int32, Uint32, Int64, Uint64
         ])
     };
 
     // Floating-point types
     ($name:literal, Float) => {
-        $crate::shader!($name, [Float, Float16, Double])
+        $crate::shader!($name, [Float, Float16])
     };
 
     // Explicit type list for custom subsets

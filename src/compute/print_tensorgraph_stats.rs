@@ -75,7 +75,7 @@ pub fn print_tensor_flow(cm: &ComputeManager) {
 
                 let inputs = cm.tensor_graph.get_operation_inputs(op_id);
                 println!("  Inputs:");
-                for input in inputs {
+                for &input in inputs {
                     let tensor = cm.tensor_read(input);
                     let dtype = format!("{:?}", tensor.desc().data_type());
                     let shape = format!("{:?}", tensor.desc().dims());
@@ -106,7 +106,7 @@ pub fn print_tensor_flow(cm: &ComputeManager) {
 
                 let outputs = cm.tensor_graph.get_operation_outputs(op_id);
                 println!("  Outputs:");
-                for output in outputs {
+                for &output in outputs {
                     let tensor = cm.tensor_read(output);
                     let dtype = format!("{:?}", tensor.desc().data_type());
                     let shape = format!("{:?}", tensor.desc().dims());

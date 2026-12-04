@@ -19,54 +19,109 @@ pub mod softmax;
 pub mod sub;
 pub mod transfer;
 
-pub use add::AddInstruction;
-pub use concat::ConcatInstruction;
-pub use conv::ConvInstruction;
-pub use div::DivInstruction;
-pub use expand::ExpandInstruction;
-pub use gemm::GemmInstruction;
-pub use identity::IdentityInstruction;
-pub use matmul::MatMulInstruction;
-pub use max::MaxInstruction;
-pub use maxpool::MaxPoolInstruction;
-pub use min::MinInstruction;
-pub use mul::MulInstruction;
-pub use reducemean::ReduceMeanInstruction;
-pub use relu::ReLUInstruction;
-pub use reshape::ReshapeInstruction;
-pub use shape::ShapeInstruction;
-pub use sigmoid::SigmoidInstruction;
-pub use softmax::SoftmaxInstruction;
-pub use sub::SubInstruction;
-pub use transfer::TransferToDeviceInstruction;
+pub use concat::Concat;
+pub use conv::Conv;
+pub use expand::Expand;
+pub use gemm::Gemm;
+pub use maxpool::MaxPool;
+pub use reducemean::ReduceMean;
+pub use reshape::Reshape;
+pub use shape::Shape;
+pub use softmax::Softmax;
+pub use transfer::TransferToDevice;
 
 pub use crate::gpu::PushConstants;
 
 use crate::{
     ComputeManager, tensor::ComputeTarget, tensor_graph::TensorId, utils::error::VKMLError,
 };
-use std::fmt::Debug;
 
-pub trait Instruction: Debug + Send + Sync {
-    // Get all input tensor IDs used by this instruction
-    fn get_input_tensor_ids(&self) -> Vec<TensorId>;
+#[derive(Debug)]
+pub struct Instruction {
+    pub inputs: Vec<TensorId>,
+    pub outputs: Vec<TensorId>,
+    pub op: Op,
+}
 
-    // Get all output tensor IDs for this instruction
-    fn get_output_tensor_ids(&self) -> Vec<TensorId>;
+#[derive(Debug)]
+pub enum Op {
+    Add,
+    Concat(Concat),
+    Conv(Conv),
+    Div,
+    Expand(Expand),
+    Gemm(Gemm),
+    Identity,
+    MatMul,
+    Max,
+    MaxPool(MaxPool),
+    Min,
+    Mul,
+    ReduceMean(ReduceMean),
+    ReLU,
+    Reshape(Reshape),
+    Shape(Shape),
+    Sigmoid,
+    Softmax(Softmax),
+    Sub,
+    TransferToDevice(TransferToDevice),
+}
 
-    // Remap tensor IDs (used during graph construction)
-    fn remap_tensor_ids(&mut self, new_inputs: &[TensorId], new_outputs: &[TensorId]);
-
-    // Select execution dispatch for a given compute target
-    fn select_operation(
+impl Instruction {
+    pub fn select_operation(
         &self,
         target: &ComputeTarget,
         cm: &ComputeManager,
-    ) -> Result<Option<Dispatch>, VKMLError>;
+    ) -> Result<Option<Dispatch>, VKMLError> {
+        match &self.op {
+            Op::Add => add::select_operation(&self.inputs, &self.outputs, target, cm),
+            Op::Concat(op) => op.select_operation(&self.inputs, &self.outputs, target, cm),
+            Op::Conv(op) => op.select_operation(&self.inputs, &self.outputs, target, cm),
+            Op::Div => div::select_operation(&self.inputs, &self.outputs, target, cm),
+            Op::Expand(op) => op.select_operation(&self.inputs, &self.outputs, target, cm),
+            Op::Gemm(op) => op.select_operation(&self.inputs, &self.outputs, target, cm),
+            Op::Identity => identity::select_operation(&self.inputs, &self.outputs, target, cm),
+            Op::MatMul => matmul::select_operation(&self.inputs, &self.outputs, target, cm),
+            Op::Max => max::select_operation(&self.inputs, &self.outputs, target, cm),
+            Op::MaxPool(op) => op.select_operation(&self.inputs, &self.outputs, target, cm),
+            Op::Min => min::select_operation(&self.inputs, &self.outputs, target, cm),
+            Op::Mul => mul::select_operation(&self.inputs, &self.outputs, target, cm),
+            Op::ReduceMean(op) => op.select_operation(&self.inputs, &self.outputs, target, cm),
+            Op::ReLU => relu::select_operation(&self.inputs, &self.outputs, target, cm),
+            Op::Reshape(op) => op.select_operation(&self.inputs, &self.outputs, target, cm),
+            Op::Shape(op) => op.select_operation(&self.inputs, &self.outputs, target, cm),
+            Op::Sigmoid => sigmoid::select_operation(&self.inputs, &self.outputs, target, cm),
+            Op::Softmax(op) => op.select_operation(&self.inputs, &self.outputs, target, cm),
+            Op::Sub => sub::select_operation(&self.inputs, &self.outputs, target, cm),
+            Op::TransferToDevice(op) => {
+                op.select_operation(&self.inputs, &self.outputs, target, cm)
+            }
+        }
+    }
 
-    // Execute on CPU (default implementation returns error)
-    fn execute_cpu(&self, _cm: &ComputeManager) {
-        panic!("CPU execution not implemented for {:?}", self)
+    pub fn execute_cpu(&self, cm: &ComputeManager) {
+        match &self.op {
+            Op::Add => add::execute_cpu(&self.inputs, &self.outputs, cm),
+            Op::Concat(op) => op.execute_cpu(&self.inputs, &self.outputs, cm),
+            Op::Conv(op) => op.execute_cpu(&self.inputs, &self.outputs, cm),
+            Op::Div => div::execute_cpu(&self.inputs, &self.outputs, cm),
+            Op::Expand(op) => op.execute_cpu(&self.inputs, &self.outputs, cm),
+            Op::Gemm(op) => op.execute_cpu(&self.inputs, &self.outputs, cm),
+            Op::Identity => identity::execute_cpu(&self.inputs, &self.outputs, cm),
+            Op::MatMul => matmul::execute_cpu(&self.inputs, &self.outputs, cm),
+            Op::Max => max::execute_cpu(&self.inputs, &self.outputs, cm),
+            Op::MaxPool(op) => op.execute_cpu(&self.inputs, &self.outputs, cm),
+            Op::Min => min::execute_cpu(&self.inputs, &self.outputs, cm),
+            Op::Mul => mul::execute_cpu(&self.inputs, &self.outputs, cm),
+            Op::ReduceMean(op) => op.execute_cpu(&self.inputs, &self.outputs, cm),
+            Op::ReLU => relu::execute_cpu(&self.inputs, &self.outputs, cm),
+            Op::Reshape(op) => op.execute_cpu(&self.inputs, &self.outputs, cm),
+            Op::Shape(op) => op.execute_cpu(&self.inputs, &self.outputs, cm),
+            Op::Sigmoid => sigmoid::execute_cpu(&self.inputs, &self.outputs, cm),
+            Op::Softmax(op) => op.execute_cpu(&self.inputs, &self.outputs, cm),
+            Op::Sub => sub::execute_cpu(&self.inputs, &self.outputs, cm),
+            Op::TransferToDevice(op) => op.execute_cpu(&self.inputs, &self.outputs, cm),
+        }
     }
 }
 

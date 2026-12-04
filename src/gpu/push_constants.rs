@@ -61,3 +61,9 @@ impl PushConstants {
         self.len == 0
     }
 }
+
+impl Default for PushConstants {
+    fn default() -> Self {
+        Self::new()
+    }
+}

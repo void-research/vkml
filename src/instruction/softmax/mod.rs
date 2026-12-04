@@ -4,34 +4,20 @@ use crate::ComputeManager;
 use crate::VKMLError;
 use crate::gpu::shader::{Shader, shader};
 use crate::{
-    instruction::{
-        Dispatch, Instruction, PushConstants, VkOperation, softmax::f32_f32_cpu::f32_f32_cpu,
-    },
+    instruction::{Dispatch, PushConstants, VkOperation, softmax::f32_f32_cpu::f32_f32_cpu},
     tensor::ComputeTarget,
     tensor_graph::TensorId,
 };
 use onnx_extractor::DataType;
-use std::fmt::{Debug, Formatter, Result as FmtResult};
 
 pub static SHADER: Shader = shader!("softmax", Float);
 
-pub struct SoftmaxInstruction {
-    pub src: TensorId,
-    pub dst: TensorId,
+#[derive(Debug)]
+pub struct Softmax {
     pub axis: Option<i64>,
 }
 
-impl Debug for SoftmaxInstruction {
-    fn fmt(&self, f: &mut Formatter<'_>) -> FmtResult {
-        write!(
-            f,
-            "Softmax(src={}, dst={}, axis={:?})",
-            self.src, self.dst, self.axis
-        )
-    }
-}
-
-impl SoftmaxInstruction {
+impl Softmax {
     fn resolve_axis(&self, rank: usize) -> usize {
         let axis = self.axis.unwrap_or(-1);
         if axis < 0 {
@@ -40,34 +26,17 @@ impl SoftmaxInstruction {
             axis as usize
         }
     }
-}
 
-impl Instruction for SoftmaxInstruction {
-    fn get_input_tensor_ids(&self) -> Vec<TensorId> {
-        vec![self.src]
-    }
-
-    fn get_output_tensor_ids(&self) -> Vec<TensorId> {
-        vec![self.dst]
-    }
-
-    fn remap_tensor_ids(&mut self, new_inputs: &[TensorId], new_outputs: &[TensorId]) {
-        if !new_inputs.is_empty() {
-            self.src = new_inputs[0];
-        }
-
-        if !new_outputs.is_empty() {
-            self.dst = new_outputs[0];
-        }
-    }
-
-    fn select_operation(
+    pub fn select_operation(
         &self,
+        inputs: &[TensorId],
+        outputs: &[TensorId],
         target: &ComputeTarget,
         cm: &ComputeManager,
     ) -> Result<Option<Dispatch>, VKMLError> {
-        let src_desc = cm.tensor_desc(self.src);
-        let dst_desc = cm.tensor_desc(self.dst);
+        let (src, dst) = (inputs[0], outputs[0]);
+        let src_desc = cm.tensor_desc(src);
+        let dst_desc = cm.tensor_desc(dst);
         let dst_dtype = dst_desc.data_type();
 
         match target {
@@ -93,8 +62,8 @@ impl Instruction for SoftmaxInstruction {
                     local_size,
                     work_size: [(batch_size * local_size[0] as usize) as u32, 1, 1],
                     push_constants: PushConstants::new()
-                        .buffer(self.src)
-                        .buffer(self.dst)
+                        .buffer(src)
+                        .buffer(dst)
                         .push(batch_size as u32)
                         .push(feature_size as u32),
                 })))
@@ -111,14 +80,12 @@ impl Instruction for SoftmaxInstruction {
         }
     }
 
-    fn execute_cpu(&self, cm: &ComputeManager) {
-        assert!(
-            self.src != self.dst,
-            "Cannot use Softmax for in-place operation"
-        );
+    pub fn execute_cpu(&self, inputs: &[TensorId], outputs: &[TensorId], cm: &ComputeManager) {
+        let (src, dst) = (inputs[0], outputs[0]);
+        assert!(src != dst, "Cannot use Softmax for in-place operation");
 
-        let src_tensor = cm.tensor_read(self.src);
-        let dst_tensor = cm.tensor_write(self.dst);
+        let src_tensor = cm.tensor_read(src);
+        let dst_tensor = cm.tensor_write(dst);
 
         let dims = src_tensor.desc().dims();
         let dim = self.resolve_axis(dims.len());

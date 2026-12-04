@@ -2,7 +2,7 @@ use crate::compute::cpu_compute::CPUCompute;
 use crate::compute::optimisations::Optimisations;
 use crate::compute::print_tensorgraph_stats;
 use crate::gpu::pool::GpuPool;
-use crate::instruction::{Instruction, TransferToDeviceInstruction};
+use crate::instruction::{Instruction, Op, TransferToDevice};
 use crate::onnx_parser::parse_onnx_model;
 use crate::scheduler::{ExecutionPlan, create_execution_plan, execute_plan};
 use crate::tensor::TensorCell;
@@ -150,7 +150,7 @@ impl ComputeManager {
         let mut new_tensors: Vec<(TensorDesc, ComputeTarget)> = Vec::new();
 
         // Transfer operations to insert: (insert_before_op, transfer_instr)
-        let mut transfer_operations: Vec<(OperationId, Box<dyn Instruction>)> = Vec::new();
+        let mut transfer_operations: Vec<(OperationId, Instruction)> = Vec::new();
 
         // Track available memory per device (GPUs then CPU)
         let mut available_memory: Vec<(ComputeTarget, u64)> = self
@@ -165,8 +165,8 @@ impl ComputeManager {
 
         for &op_id in flattened_ops {
             let instruction = &self.tensor_graph.operations[op_id];
-            let input_tensors = instruction.get_input_tensor_ids();
-            let output_tensors = instruction.get_output_tensor_ids();
+            let input_tensors = &instruction.inputs;
+            let output_tensors = &instruction.outputs;
 
             let mut dev_idx_opt = None;
             for (idx, (cand_device, available)) in available_memory.iter().enumerate() {
@@ -237,12 +237,14 @@ impl ComputeManager {
 
                                 if is_input {
                                     let src_device = tensor_locations[tid].clone().unwrap();
-                                    let transfer_instr = Box::new(TransferToDeviceInstruction {
-                                        src: tid,
-                                        dst: new_tensor_id,
-                                        source_device: src_device,
-                                        target_device: current_device.clone(),
-                                    });
+                                    let transfer_instr = Instruction {
+                                        inputs: vec![tid],
+                                        outputs: vec![new_tensor_id],
+                                        op: Op::TransferToDevice(TransferToDevice {
+                                            source_device: src_device,
+                                            target_device: current_device.clone(),
+                                        }),
+                                    };
                                     transfer_operations.push((op_id, transfer_instr));
                                 }
 
@@ -258,8 +260,8 @@ impl ComputeManager {
                 result
             };
 
-            let new_inputs = process_tensors(&input_tensors, true);
-            let new_outputs = process_tensors(&output_tensors, false);
+            let new_inputs = process_tensors(input_tensors, true);
+            let new_outputs = process_tensors(output_tensors, false);
 
             if remapping_needed {
                 operation_remappings[op_id] = Some((new_inputs, new_outputs));
@@ -291,7 +293,7 @@ impl ComputeManager {
         let original_ops = std::mem::take(&mut self.tensor_graph.operations);
 
         // Prepare a per-op list of transfers
-        let mut transfers_for_op: Vec<Vec<Box<dyn Instruction>>> =
+        let mut transfers_for_op: Vec<Vec<Instruction>> =
             (0..original_ops.len()).map(|_| Vec::new()).collect();
 
         // Sort transfers to preserve deterministic order
@@ -313,10 +315,9 @@ impl ComputeManager {
             }
 
             // Apply remap to the original op if needed
-            if let Some((new_inputs, new_outputs)) =
-                operation_remappings.get(i).and_then(|o| o.clone())
-            {
-                orig_op.remap_tensor_ids(&new_inputs, &new_outputs);
+            if let Some((new_inputs, new_outputs)) = operation_remappings[i].take() {
+                orig_op.inputs = new_inputs;
+                orig_op.outputs = new_outputs;
             }
 
             new_op_devices.push(original_op_devices[i].clone());
@@ -546,10 +547,7 @@ impl ComputeManager {
 
         global_pool().run_mut(batch_copy_task, &mut copy_params);
 
-        copy_params
-            .into_iter()
-            .map(|p| p.output.unwrap())
-            .collect()
+        copy_params.into_iter().map(|p| p.output.unwrap()).collect()
     }
 
     // safety: uses UnsafeCell; scheduler guarantees exclusive mutable access

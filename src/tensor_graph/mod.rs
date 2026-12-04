@@ -19,7 +19,7 @@ pub struct DependencyGraph {
 
 pub struct TensorGraph {
     pub tensor_descs: Vec<TensorDesc>,
-    pub operations: Vec<Box<dyn Instruction>>,
+    pub operations: Vec<Instruction>,
 
     // Graph entry and exit points (indices into tensor_descs)
     pub input_tensor_ids: Vec<TensorId>,
@@ -41,8 +41,7 @@ impl TensorGraph {
         let mut tensor_to_producers: Vec<Vec<OperationId>> =
             vec![Vec::new(); self.tensor_descs.len()];
         for (op_id, op) in self.operations.iter().enumerate() {
-            let outputs = op.get_output_tensor_ids();
-            for &t in &outputs {
+            for &t in &op.outputs {
                 if t >= tensor_to_producers.len() {
                     tensor_to_producers.resize_with(t + 1, Vec::new);
                 }
@@ -62,8 +61,7 @@ impl TensorGraph {
                 stamp = 1;
             }
 
-            let inputs = op.get_input_tensor_ids();
-            for &t in &inputs {
+            for &t in &op.inputs {
                 if t >= tensor_to_producers.len() {
                     continue;
                 }
@@ -121,10 +119,9 @@ impl TensorGraph {
         }
     }
 
-    pub fn get_instruction_or_panic(&self, idx: usize) -> &dyn Instruction {
+    pub fn get_instruction_or_panic(&self, idx: usize) -> &Instruction {
         self.operations
             .get(idx)
-            .map(|boxed| boxed.as_ref())
             .unwrap_or_else(|| panic!("Instruction index {} is out of bounds", idx))
     }
 
@@ -134,7 +131,7 @@ impl TensorGraph {
             .iter()
             .enumerate()
             .filter_map(|(op_idx, op)| {
-                if op.get_output_tensor_ids().contains(&tensor_id) {
+                if op.outputs.contains(&tensor_id) {
                     Some(op_idx)
                 } else {
                     None
@@ -149,7 +146,7 @@ impl TensorGraph {
             .iter()
             .enumerate()
             .filter_map(|(op_idx, op)| {
-                if op.get_input_tensor_ids().contains(&tensor_id) {
+                if op.inputs.contains(&tensor_id) {
                     Some(op_idx)
                 } else {
                     None
@@ -159,21 +156,17 @@ impl TensorGraph {
     }
 
     // Get all input tensors for a given operation
-    pub fn get_operation_inputs(&self, op_idx: usize) -> Vec<usize> {
-        if op_idx < self.operations.len() {
-            self.operations[op_idx].get_input_tensor_ids()
-        } else {
-            Vec::new()
-        }
+    pub fn get_operation_inputs(&self, op_idx: usize) -> &[TensorId] {
+        self.operations
+            .get(op_idx)
+            .map_or(&[], |op| op.inputs.as_slice())
     }
 
     // Get all output tensors for a given operation
-    pub fn get_operation_outputs(&self, op_idx: usize) -> Vec<usize> {
-        if op_idx < self.operations.len() {
-            self.operations[op_idx].get_output_tensor_ids()
-        } else {
-            Vec::new()
-        }
+    pub fn get_operation_outputs(&self, op_idx: usize) -> &[TensorId] {
+        self.operations
+            .get(op_idx)
+            .map_or(&[], |op| op.outputs.as_slice())
     }
 
     pub fn get_input_tensor_ids(&self) -> &[TensorId] {
