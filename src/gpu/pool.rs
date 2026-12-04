@@ -16,7 +16,7 @@ pub struct GpuPool {
 
 impl GpuPool {
     pub fn new(selected: Option<Vec<usize>>) -> Result<Self, VKMLError> {
-        unsafe {
+        let (entry, instance, physical_devices) = unsafe {
             let loader = LibloadingLoader::new(LIBRARY).expect("Failed to load Vulkan library");
             let entry = Entry::new(loader).expect("Failed to create Vulkan entry point");
 
@@ -42,63 +42,62 @@ impl GpuPool {
             };
 
             let instance = Arc::new(entry.create_instance(&create_info, None)?);
-
             let physical_devices = instance.enumerate_physical_devices()?;
+            (entry, instance, physical_devices)
+        };
 
-            let devices: Vec<vk::PhysicalDevice> = match &selected {
-                Some(indices) => {
-                    let mut seen = HashSet::with_capacity(indices.len());
-                    let mut list = Vec::with_capacity(indices.len());
-                    for &idx in indices {
-                        if idx >= physical_devices.len() {
-                            return Err(VKMLError::GpuPool(format!(
-                                "Selected GPU index {idx} out of range"
-                            )));
-                        }
-                        if !seen.insert(idx) {
-                            return Err(VKMLError::GpuPool(format!(
-                                "Duplicate GPU index {idx} in selection"
-                            )));
-                        }
-                        list.push(physical_devices[idx]);
+        let devices: Vec<vk::PhysicalDevice> = match &selected {
+            Some(indices) => {
+                let mut seen = HashSet::with_capacity(indices.len());
+                let mut list = Vec::with_capacity(indices.len());
+                for &idx in indices {
+                    if idx >= physical_devices.len() {
+                        return Err(VKMLError::GpuPool(format!(
+                            "Selected GPU index {idx} out of range"
+                        )));
                     }
-                    list
+                    if !seen.insert(idx) {
+                        return Err(VKMLError::GpuPool(format!(
+                            "Duplicate GPU index {idx} in selection"
+                        )));
+                    }
+                    list.push(physical_devices[idx]);
                 }
-                None => physical_devices,
-            };
-
-            let count = devices.len();
-            let mut gpus = Vec::with_capacity(count);
-
-            let tasks: Vec<GpuInitParams> = devices
-                .iter()
-                .enumerate()
-                .map(|(i, &physical_device)| GpuInitParams {
-                    instance: instance.clone(),
-                    physical_device,
-                    index: i,
-                    out_ptr: gpus.as_mut_ptr(),
-                })
-                .collect();
-
-            global_pool().run(gpu_init_task, &tasks);
-            gpus.set_len(count);
-
-            if selected.is_none() {
-                // Sort GPUs: discrete GPUs first, then by total memory (descending)
-                gpus.sort_by_key(|gpu| {
-                    (
-                        gpu.device_type() != vk::PhysicalDeviceType::DISCRETE_GPU,
-                        std::cmp::Reverse(gpu.memory_total()),
-                    )
-                });
+                list
             }
+            None => physical_devices,
+        };
 
-            Ok(Self {
-                gpus,
-                _entry: entry,
+        let mut tasks: Vec<GpuInitParams<'_>> = devices
+            .iter()
+            .map(|&physical_device| GpuInitParams {
+                instance: &instance,
+                physical_device,
+                output: None,
             })
+            .collect();
+
+        global_pool().run_mut(gpu_init_task, &mut tasks);
+
+        let mut gpus: Vec<Arc<Gpu>> = tasks
+            .into_iter()
+            .map(|t| t.output.unwrap())
+            .collect::<Result<_, _>>()?;
+
+        if selected.is_none() {
+            // Sort GPUs: discrete GPUs first, then by total memory (descending)
+            gpus.sort_by_key(|gpu| {
+                (
+                    gpu.device_type() != vk::PhysicalDeviceType::DISCRETE_GPU,
+                    std::cmp::Reverse(gpu.memory_total()),
+                )
+            });
         }
+
+        Ok(Self {
+            gpus,
+            _entry: entry,
+        })
     }
 
     pub fn gpus(&self) -> &[Arc<Gpu>] {
@@ -112,21 +111,12 @@ impl std::fmt::Debug for GpuPool {
     }
 }
 
-struct GpuInitParams {
-    instance: Arc<Instance>,
+struct GpuInitParams<'a> {
+    instance: &'a Arc<Instance>,
     physical_device: vk::PhysicalDevice,
-    index: usize,
-    out_ptr: *mut Arc<Gpu>,
+    output: Option<Result<Arc<Gpu>, VKMLError>>,
 }
 
-fn gpu_init_task(params: &GpuInitParams) {
-    let gpu = Arc::new(
-        Gpu::new(params.instance.clone(), params.physical_device)
-            .expect("Failed to initialise GPU"),
-    );
-
-    unsafe {
-        let slot = params.out_ptr.add(params.index);
-        ptr::write(slot, gpu);
-    }
+fn gpu_init_task(params: &mut GpuInitParams<'_>) {
+    params.output = Some(Gpu::new(params.instance.clone(), params.physical_device).map(Arc::new));
 }

@@ -47,7 +47,7 @@ use crate::{
 };
 use std::fmt::Debug;
 
-pub trait Instruction: Debug {
+pub trait Instruction: Debug + Send + Sync {
     // Get all input tensor IDs used by this instruction
     fn get_input_tensor_ids(&self) -> Vec<TensorId>;
 

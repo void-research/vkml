@@ -25,7 +25,7 @@ vulkanalia = { version = "0.35", features = ["libloading"] }
 thiserror = "2"
 sys-info = "0.9"
 bytemuck = "1"
-zero-pool = "0.9"
+zero-pool = "0.10"
 onnx-extractor = "0.5"
 
 #[dev-dependencies]

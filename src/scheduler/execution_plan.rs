@@ -31,14 +31,7 @@ pub struct ExecutionChunk {
 
 pub struct ExecutionPlan {
     pub chunks: Vec<ExecutionChunk>,
-    pub output_chunks: Vec<ChunkId>,
     pub root_chunks: Vec<ChunkId>,
-}
-
-impl ExecutionPlan {
-    pub fn total_chunks(&self) -> usize {
-        self.chunks.len()
-    }
 }
 
 // intermediate chunk representation during planning
@@ -64,7 +57,7 @@ pub fn create_execution_plan(compute_manager: &ComputeManager) -> Result<Executi
     let (mut chunks, op_to_chunk) = cluster_operations_into_chunks(tensor_graph, dep_graph);
 
     // stage 2: build chunk DAG and identify output chunks
-    let (root_chunks, output_chunks) =
+    let root_chunks =
         build_chunk_dag_and_mark_outputs(&mut chunks, dep_graph, &op_to_chunk, tensor_graph)?;
 
     // stage 3: assemble execution chunks (layering, sync, command buffers)
@@ -72,7 +65,6 @@ pub fn create_execution_plan(compute_manager: &ComputeManager) -> Result<Executi
 
     Ok(ExecutionPlan {
         chunks: execution_chunks,
-        output_chunks,
         root_chunks,
     })
 }
@@ -135,7 +127,7 @@ fn build_chunk_dag_and_mark_outputs(
     dep_graph: &DependencyGraph,
     op_to_chunk: &[ChunkId],
     tensor_graph: &TensorGraph,
-) -> Result<(Vec<ChunkId>, Vec<ChunkId>), VKMLError> {
+) -> Result<Vec<ChunkId>, VKMLError> {
     // build predecessor lists and collect root chunks
     let mut root_chunks = Vec::new();
 
@@ -174,9 +166,9 @@ fn build_chunk_dag_and_mark_outputs(
 
     // mark chunks that produce graph outputs
     let output_set: HashSet<TensorId> = tensor_graph.output_tensor_ids.iter().copied().collect();
-    let mut output_chunks = Vec::new();
+    let mut has_output = false;
 
-    for (chunk_id, chunk) in chunks.iter_mut().enumerate() {
+    for chunk in chunks.iter_mut() {
         let produces_output = chunk.operations.iter().any(|&op| {
             tensor_graph.operations[op]
                 .get_output_tensor_ids()
@@ -185,18 +177,17 @@ fn build_chunk_dag_and_mark_outputs(
         });
         if produces_output {
             chunk.is_output = true;
-            output_chunks.push(chunk_id);
+            has_output = true;
         }
     }
 
-    if output_chunks.is_empty() {
+    if !has_output {
         for chunk in chunks.iter_mut() {
             chunk.is_output = true;
         }
-        output_chunks = (0..chunks.len()).collect();
     }
 
-    Ok((root_chunks, output_chunks))
+    Ok(root_chunks)
 }
 
 fn assemble_execution_chunks(

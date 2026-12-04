@@ -1,6 +1,3 @@
-use std::ptr::NonNull;
-use std::{mem, ptr};
-
 use crate::compute::cpu_compute::CPUCompute;
 use crate::compute::optimisations::Optimisations;
 use crate::compute::print_tensorgraph_stats;
@@ -331,7 +328,7 @@ impl ComputeManager {
         self.tensor_graph.operation_to_device = new_op_devices;
 
         // Now actually allocate the tensors.
-        self.allocate_tensors(tensor_locations, initialisers);
+        self.allocate_tensors(tensor_locations, initialisers)?;
 
         // Cache the dependency graph and pre-compile the execution plan
         let new_dep_graph = self.tensor_graph.dependency_graph();
@@ -345,28 +342,32 @@ impl ComputeManager {
     fn allocate_tensors(
         &mut self,
         tensor_locations: Vec<Option<ComputeTarget>>,
-        mut initialisers: Vec<Initialiser>,
-    ) {
-        let count = self.tensor_graph.tensor_descs.len();
+        initialisers: Vec<Initialiser>,
+    ) -> Result<(), VKMLError> {
+        let mut initialisers = initialisers.into_iter();
 
-        self.tensors.reserve(count);
-        let out_ptr: *mut TensorCell = self.tensors.as_mut_ptr();
-        let manager_ptr = NonNull::from(&*self);
-
-        let tasks: Box<[SingleAllocParams]> = (0..count)
-            .map(|i| SingleAllocParams {
-                index: i,
-                initialisers_ptr: initialisers.as_mut_ptr(),
-                initialisers_len: initialisers.len(),
-                manager_ptr,
-                out_ptrs: out_ptr,
-                tensor_locations_ptr: tensor_locations.as_ptr(),
+        let mut tasks: Vec<SingleAllocParams<'_>> = self
+            .tensor_graph
+            .tensor_descs
+            .iter()
+            .zip(tensor_locations)
+            .map(|(desc, loc)| SingleAllocParams {
+                desc,
+                target: loc.unwrap_or(ComputeTarget::Cpu),
+                initialiser: initialisers.next(),
+                manager: self,
+                output: None,
             })
             .collect();
 
-        global_pool().run(single_allocate_task, &tasks);
+        global_pool().run_mut(single_allocate_task, &mut tasks);
 
-        unsafe { self.tensors.set_len(count) };
+        self.tensors = tasks
+            .into_iter()
+            .map(|t| t.output.unwrap())
+            .collect::<Result<_, _>>()?;
+
+        Ok(())
     }
 
     pub fn allocate_tensor(
@@ -456,17 +457,16 @@ impl ComputeManager {
             dest.write(bytes.as_ref());
         } else {
             // multiple tensors to load to device x, do on thread pool
-            let load_params: Box<_> = batches
-                .into_iter()
-                .enumerate()
-                .map(|(batch_idx, batch)| BatchLoadParams {
-                    tensor_id: input_tensor_ids[batch_idx],
+            let mut load_params: Vec<BatchLoadParams<'_>> = input_tensor_ids
+                .iter()
+                .zip(batches)
+                .map(|(&tensor_id, batch)| BatchLoadParams {
+                    dest: self.tensor_write(tensor_id),
                     batch,
-                    compute_manager: self,
                 })
                 .collect();
 
-            global_pool().run(batch_load_task, &load_params);
+            global_pool().run_mut(batch_load_task, &mut load_params);
         }
 
         self.execute()?;
@@ -536,25 +536,20 @@ impl ComputeManager {
 
     /// helper that mirrors the old forward() behavior, materialise a list of tensor IDs as CPU-backed tensors
     pub fn tensor_read_vec(&self, tensor_ids: &[TensorId]) -> Vec<Tensor> {
-        let output_count = tensor_ids.len();
-        let mut output_batches: Vec<Tensor> = Vec::with_capacity(output_count);
-        let out_ptr: *mut Tensor = output_batches.as_mut_ptr();
-
-        let copy_params: Box<_> = tensor_ids
+        let mut copy_params: Vec<BatchCopyParams<'_>> = tensor_ids
             .iter()
-            .enumerate()
-            .map(|(idx, &tensor_id)| BatchCopyParams {
-                tensor_id,
-                output_index: idx,
-                compute_manager: self,
-                out_ptr,
+            .map(|&tensor_id| BatchCopyParams {
+                src: self.tensor_read(tensor_id),
+                output: None,
             })
             .collect();
 
-        global_pool().run(batch_copy_task, &copy_params);
+        global_pool().run_mut(batch_copy_task, &mut copy_params);
 
-        unsafe { output_batches.set_len(output_count) };
-        output_batches
+        copy_params
+            .into_iter()
+            .map(|p| p.output.unwrap())
+            .collect()
     }
 
     // safety: uses UnsafeCell; scheduler guarantees exclusive mutable access
@@ -564,68 +559,42 @@ impl ComputeManager {
     }
 }
 
-struct SingleAllocParams {
-    index: usize,
-    initialisers_ptr: *mut Initialiser,
-    initialisers_len: usize,
-    manager_ptr: NonNull<ComputeManager>,
-    out_ptrs: *mut TensorCell,
-    tensor_locations_ptr: *const Option<ComputeTarget>,
+struct SingleAllocParams<'a> {
+    desc: &'a TensorDesc,
+    target: ComputeTarget,
+    initialiser: Option<Initialiser>,
+    manager: &'a ComputeManager,
+    output: Option<Result<TensorCell, VKMLError>>,
 }
 
-fn single_allocate_task(params: &SingleAllocParams) {
-    let manager: &ComputeManager = unsafe { params.manager_ptr.as_ref() };
-
-    let desc: &TensorDesc = &manager.tensor_graph.tensor_descs[params.index];
-
-    let target = unsafe {
-        (&*params.tensor_locations_ptr.add(params.index))
-            .as_ref()
-            .cloned()
-            .unwrap_or(ComputeTarget::Cpu)
-    };
-
-    // Take ownership of initialiser if within bounds, otherwise use None
-    let initialiser = if params.index < params.initialisers_len {
-        unsafe { mem::take(&mut *params.initialisers_ptr.add(params.index)) }
-    } else {
-        Initialiser::None
-    };
-
-    let tensor = manager.allocate_tensor(desc, &target, initialiser).unwrap();
-
-    unsafe {
-        let slot = params.out_ptrs.add(params.index);
-        ptr::write(slot, TensorCell::new(tensor));
-    }
+fn single_allocate_task(params: &mut SingleAllocParams<'_>) {
+    let initialiser = params.initialiser.take().unwrap_or(Initialiser::None);
+    params.output = Some(
+        params
+            .manager
+            .allocate_tensor(params.desc, &params.target, initialiser)
+            .map(TensorCell::new),
+    );
 }
 
 struct BatchLoadParams<'a> {
-    tensor_id: usize,
+    dest: &'a mut Tensor,
     batch: Tensor,
-    compute_manager: &'a ComputeManager,
 }
 
-fn batch_load_task(params: &BatchLoadParams) {
-    let dest = params.compute_manager.tensor_write(params.tensor_id);
-
+fn batch_load_task(params: &mut BatchLoadParams<'_>) {
     let bytes = params.batch.read();
-    dest.write(bytes.as_ref());
+    params.dest.write(bytes.as_ref());
 }
 
 struct BatchCopyParams<'a> {
-    tensor_id: usize,
-    output_index: usize,
-    compute_manager: &'a ComputeManager,
-    out_ptr: *mut Tensor,
+    src: &'a Tensor,
+    output: Option<Tensor>,
 }
 
-fn batch_copy_task(params: &BatchCopyParams) {
-    let tensor = params.compute_manager.tensor_read(params.tensor_id);
-    let batch = Tensor::new_cpu(tensor.desc().clone(), tensor.read().into());
-
-    unsafe {
-        let slot = params.out_ptr.add(params.output_index);
-        ptr::write(slot, batch);
-    }
+fn batch_copy_task(params: &mut BatchCopyParams<'_>) {
+    params.output = Some(Tensor::new_cpu(
+        params.src.desc().clone(),
+        params.src.read().into(),
+    ));
 }
