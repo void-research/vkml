@@ -3,12 +3,10 @@ use std::sync::Arc;
 use vulkanalia::vk::{self, DeviceV1_0};
 
 use crate::TensorGraph;
-use crate::compute::compute_manager::ComputeManager;
 use crate::gpu::Gpu;
-use crate::instruction::Dispatch;
-use crate::tensor::ComputeTarget;
-use crate::tensor_graph::{DependencyGraph, OperationId, TensorId};
-use crate::utils::error::VKMLError;
+use crate::tensor::{ComputeTarget, TensorId, TensorStore};
+use crate::tensor_graph::{DependencyGraph, OperationId};
+use crate::utils::{Optimisations, error::VKMLError};
 
 pub type ChunkId = usize;
 
@@ -43,25 +41,31 @@ struct ClusteredChunk {
     is_output: bool,
 }
 
-pub fn create_execution_plan(compute_manager: &ComputeManager) -> Result<ExecutionPlan, VKMLError> {
-    let tensor_graph = &compute_manager.tensor_graph;
+pub fn create_execution_plan(
+    tensor_graph: &TensorGraph,
+    op_devices: &[ComputeTarget],
+    tensors: &TensorStore,
+    opts: &Optimisations,
+) -> Result<ExecutionPlan, VKMLError> {
     if tensor_graph.operations.is_empty() {
         return Err(VKMLError::GraphScheduler(
             "Scheduler cannot execute an empty graph".into(),
         ));
     }
 
-    let dep_graph = compute_manager.dependency_graph();
+    let dep_graph = tensor_graph.dependency_graph();
 
     // stage 1: group operations into target specific chunks
-    let (mut chunks, op_to_chunk) = cluster_operations_into_chunks(tensor_graph, dep_graph);
+    let (mut chunks, op_to_chunk) =
+        cluster_operations_into_chunks(tensor_graph, op_devices, &dep_graph);
 
     // stage 2: build chunk DAG and identify output chunks
     let root_chunks =
-        build_chunk_dag_and_mark_outputs(&mut chunks, dep_graph, &op_to_chunk, tensor_graph)?;
+        build_chunk_dag_and_mark_outputs(&mut chunks, &dep_graph, &op_to_chunk, tensor_graph)?;
 
     // stage 3: assemble execution chunks (layering, sync, command buffers)
-    let execution_chunks = assemble_execution_chunks(chunks, compute_manager)?;
+    let execution_chunks =
+        assemble_execution_chunks(chunks, tensor_graph, &dep_graph, tensors, opts)?;
 
     Ok(ExecutionPlan {
         chunks: execution_chunks,
@@ -71,6 +75,7 @@ pub fn create_execution_plan(compute_manager: &ComputeManager) -> Result<Executi
 
 fn cluster_operations_into_chunks(
     tensor_graph: &TensorGraph,
+    op_devices: &[ComputeTarget],
     dep_graph: &DependencyGraph,
 ) -> (Vec<ClusteredChunk>, Vec<ChunkId>) {
     let op_count = tensor_graph.operations.len();
@@ -79,7 +84,7 @@ fn cluster_operations_into_chunks(
     let mut active_chunks: Vec<(ComputeTarget, ChunkId)> = Vec::new();
 
     for &op in &dep_graph.topological_order {
-        let target = &tensor_graph.operation_to_device[op];
+        let target = &op_devices[op];
 
         // invariant: an operation can only be fused into the target's current active chunk
         // if ALL of its predecessors are already members of that exact same chunk.
@@ -192,9 +197,11 @@ fn build_chunk_dag_and_mark_outputs(
 
 fn assemble_execution_chunks(
     chunks: Vec<ClusteredChunk>,
-    compute_manager: &ComputeManager,
+    tensor_graph: &TensorGraph,
+    dep_graph: &DependencyGraph,
+    tensors: &TensorStore,
+    opts: &Optimisations,
 ) -> Result<Vec<ExecutionChunk>, VKMLError> {
-    let dep_graph = compute_manager.dependency_graph();
     let chunk_targets: Vec<ComputeTarget> = chunks.iter().map(|c| c.target.clone()).collect();
     let mut execution_chunks = Vec::with_capacity(chunks.len());
 
@@ -210,8 +217,13 @@ fn assemble_execution_chunks(
                         .iter()
                         .any(|&dep| chunk_targets[dep] != chunk.target);
 
-                let command_buffer =
-                    create_gpu_chunk_command_buffer(compute_manager, &operation_layers, gpu)?;
+                let command_buffer = create_gpu_chunk_command_buffer(
+                    tensor_graph,
+                    tensors,
+                    opts,
+                    &operation_layers,
+                    gpu,
+                )?;
 
                 Executor::Gpu {
                     gpu: gpu.clone(),
@@ -265,7 +277,9 @@ fn organise_chunk_into_layers(
 
 // record GPU commands layer by layer with memory barriers
 fn create_gpu_chunk_command_buffer(
-    compute_manager: &ComputeManager,
+    tensor_graph: &TensorGraph,
+    tensors: &TensorStore,
+    opts: &Optimisations,
     operation_layers: &[Vec<OperationId>],
     gpu: &Arc<Gpu>,
 ) -> Result<vk::CommandBuffer, VKMLError> {
@@ -276,7 +290,7 @@ fn create_gpu_chunk_command_buffer(
         let mut reads = HashSet::new();
         let mut writes = HashSet::new();
         for &op_id in layer {
-            let instruction = compute_manager.tensor_graph.get_instruction_or_panic(op_id);
+            let instruction = &tensor_graph.operations[op_id];
             reads.extend(&instruction.inputs);
             writes.extend(&instruction.outputs);
         }
@@ -310,20 +324,8 @@ fn create_gpu_chunk_command_buffer(
 
         for (layer_idx, layer) in operation_layers.iter().enumerate() {
             for &op_id in layer {
-                let instruction = compute_manager.tensor_graph.get_instruction_or_panic(op_id);
-                let target = ComputeTarget::Gpu(gpu.clone());
-
-                let vk_op = match instruction.select_operation(&target, compute_manager)? {
-                    Some(Dispatch::Gpu(op)) => op,
-                    _ => {
-                        return Err(VKMLError::Instruction(format!(
-                            "Cannot record instruction {:?} into GPU command buffer on {}",
-                            instruction,
-                            gpu.device_name(),
-                        )));
-                    }
-                };
-                gpu.record_vk_operation(command_buffer, vk_op, compute_manager);
+                let instruction = &tensor_graph.operations[op_id];
+                instruction.record_gpu(gpu, command_buffer, tensors, opts)?;
             }
 
             pending_writes.extend(layer_writes[layer_idx].iter().copied());
@@ -348,7 +350,7 @@ fn create_gpu_chunk_command_buffer(
                         continue;
                     }
 
-                    let tensor = compute_manager.tensor_read(tensor_id);
+                    let tensor = tensors.read(tensor_id);
                     let memory = tensor.get_gpu_memory_or_panic();
                     buffer_barriers.push(vk::BufferMemoryBarrier2 {
                         s_type: vk::StructureType::BUFFER_MEMORY_BARRIER_2,

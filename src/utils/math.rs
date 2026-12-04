@@ -1,5 +1,3 @@
-use crate::tensor::TensorDesc;
-
 /// How to compute padding when unspecified
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum OnnxAutoPad {
@@ -12,20 +10,16 @@ pub enum OnnxAutoPad {
 /// Compute pads_begin and pads_end following ONNX semantics.
 ///
 /// Parameters mirror the instruction fields: `auto_pad`, explicit `pads` (may be empty),
-/// `kernel_shape`, `strides`, `dilations`, and the `src_desc` for input spatial sizes.
+/// `kernel_shape`, `strides`, `dilations`, and `src_dims` for input spatial sizes.
 pub fn calc_begin_and_end_pads(
     auto_pad: OnnxAutoPad,
     pads: &[i64],
     kernel_shape: &[i64],
     strides: &[i64],
     dilations: &[i64],
-    src_desc: &TensorDesc,
+    src_dims: &[i64],
 ) -> (Vec<i64>, Vec<i64>) {
-    let spatial_rank = if src_desc.ndim() >= 2 {
-        src_desc.ndim() - 2
-    } else {
-        0
-    };
+    let spatial_rank = src_dims.len().saturating_sub(2);
 
     let mut pads_begin = vec![0; spatial_rank];
     let mut pads_end = vec![0; spatial_rank];
@@ -39,7 +33,7 @@ pub fn calc_begin_and_end_pads(
         pads_end[..spatial_rank].copy_from_slice(&pads[..spatial_rank]);
     } else if auto_pad != OnnxAutoPad::NotSet {
         for i in 0..spatial_rank {
-            let in_i = src_desc.dims()[i + 2];
+            let in_i = src_dims[i + 2];
             let k = kernel_shape.get(i).copied().unwrap_or(1);
             let s = strides.get(i).copied().unwrap_or(1);
             let d = dilations.get(i).copied().unwrap_or(1);

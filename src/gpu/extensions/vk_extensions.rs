@@ -1,42 +1,14 @@
+use crate::gpu::extensions::dtype::{bool_to_vk_bool32, vk_to_onnx_dtype};
 use crate::gpu::extensions::nv_coop_matrix2::{
     CoopMatrixNV2Capabilities, query_cooperative_matrix_nv2_limits,
 };
-use crate::utils::dtype::{bool_to_vk_bool32, vk_to_onnx_dtype};
 use crate::utils::error::VKMLError;
 use onnx_extractor::DataType;
-use std::any::Any;
 use std::ffi::{CStr, c_void};
 use std::os::raw::c_char;
 use std::ptr;
 use vulkanalia::vk::{InstanceV1_0, InstanceV1_1};
 use vulkanalia::{Instance, vk};
-
-// helpers for preparing device extension names and an owned p_next chain
-pub struct DeviceCreateExtras {
-    // raw pointers into static extension names suitable for passing to Vulkan create info
-    pub name_ptrs: Vec<*const c_char>,
-    // owner for a heap-allocated p_next chain. Use pnext.ptr as the
-    // DeviceCreateInfo::next value. When no features are enabled pnext.ptr
-    // will be null and _holders will be empty.
-    pub pnext: DevicePNext,
-    pub features: vk::PhysicalDeviceFeatures,
-}
-
-impl DeviceCreateExtras {
-    // return a *const c_void for DeviceCreateInfo::next
-    // caller must keep this struct alive while the pointer is used
-    pub fn device_create_next(&self) -> *const std::ffi::c_void {
-        self.pnext.ptr as *const std::ffi::c_void
-    }
-}
-
-// owner for a heap-allocated p_next chain. ptr is the head; _holders
-// keeps the boxed structs alive while this owner is in scope.
-pub struct DevicePNext {
-    pub ptr: *mut std::ffi::c_void,
-    // hold boxed structs type-erased so they drop when this struct is dropped
-    _holders: Vec<Box<dyn Any>>,
-}
 
 #[derive(Clone, Debug)]
 pub struct CoopMatrixShape {
@@ -62,7 +34,6 @@ pub struct VkExtensions {
 }
 
 impl VkExtensions {
-    // extension names we care about
     pub const VK_KHR_COOPERATIVE_MATRIX: &'static CStr = c"VK_KHR_cooperative_matrix";
     pub const VK_NV_COOPERATIVE_MATRIX2: &'static CStr = c"VK_NV_cooperative_matrix2";
     pub const VK_EXT_MEMORY_BUDGET: &'static CStr = c"VK_EXT_memory_budget";
@@ -80,7 +51,6 @@ impl VkExtensions {
         let mut res = Self::default();
 
         for p in props {
-            // convert fixed-size name array to CStr
             let name = unsafe { CStr::from_ptr(p.extension_name.as_ptr()) };
 
             match name.to_bytes() {
@@ -122,7 +92,6 @@ impl VkExtensions {
         };
         unsafe { instance.get_physical_device_features2(physical_device, &mut feat2) };
         feat.shader_buffer_float32_atomic_add == vk::TRUE
-            && feat.shader_buffer_float64_atomic_add == vk::TRUE
     }
 
     fn query_atomic_float2_support(
@@ -149,7 +118,7 @@ impl VkExtensions {
                 .get_physical_device_cooperative_matrix_properties_khr;
 
             let mut count: u32 = 0;
-            let result = fp(physical_device, &mut count, std::ptr::null_mut());
+            let result = fp(physical_device, &mut count, ptr::null_mut());
             if result != vk::Result::SUCCESS || count == 0 {
                 return None;
             }
@@ -179,51 +148,50 @@ impl VkExtensions {
         }
     }
 
-    // return static CStr references for extensions we want to enable
-    fn enabled_extension_names(&self) -> Vec<&'static CStr> {
+    fn enabled_extension_names(&self) -> Vec<*const c_char> {
         let mut v = Vec::new();
 
         if self.cooperative_matrix.is_some() {
-            v.push(Self::VK_KHR_COOPERATIVE_MATRIX);
+            v.push(Self::VK_KHR_COOPERATIVE_MATRIX.as_ptr());
         }
         if self.cooperative_matrix_nv2.is_some() {
-            v.push(Self::VK_NV_COOPERATIVE_MATRIX2);
+            v.push(Self::VK_NV_COOPERATIVE_MATRIX2.as_ptr());
         }
         if self.memory_budget {
-            v.push(Self::VK_EXT_MEMORY_BUDGET);
+            v.push(Self::VK_EXT_MEMORY_BUDGET.as_ptr());
         }
         if self.shader_bfloat16 {
-            v.push(Self::VK_KHR_SHADER_BFLOAT16);
+            v.push(Self::VK_KHR_SHADER_BFLOAT16.as_ptr());
         }
         if self.shader_atomic_float {
-            v.push(Self::VK_EXT_SHADER_ATOMIC_FLOAT);
+            v.push(Self::VK_EXT_SHADER_ATOMIC_FLOAT.as_ptr());
         }
         if self.shader_atomic_float2 {
-            v.push(Self::VK_EXT_SHADER_ATOMIC_FLOAT2);
+            v.push(Self::VK_EXT_SHADER_ATOMIC_FLOAT2.as_ptr());
         }
 
         v
     }
 
-    // prepare C-string pointers and an owned p_next chain (if needed)
-    pub fn prepare_device_create(&self) -> DeviceCreateExtras {
-        let mut holders: Vec<Box<dyn Any>> = Vec::new();
+    pub fn with_device_features<R>(
+        &self,
+        f: impl FnOnce(*const c_void, &[*const c_char], &vk::PhysicalDeviceFeatures) -> R,
+    ) -> R {
         let mut head: *mut c_void = ptr::null_mut();
 
+        let mut coop_matrix_feat = vk::PhysicalDeviceCooperativeMatrixFeaturesKHR {
+            s_type: vk::StructureType::PHYSICAL_DEVICE_COOPERATIVE_MATRIX_FEATURES_KHR,
+            next: ptr::null_mut(),
+            cooperative_matrix: vk::TRUE,
+            cooperative_matrix_robust_buffer_access: vk::FALSE,
+        };
         if self.cooperative_matrix.is_some() {
-            let mut feat = Box::new(vk::PhysicalDeviceCooperativeMatrixFeaturesKHR {
-                s_type: vk::StructureType::PHYSICAL_DEVICE_COOPERATIVE_MATRIX_FEATURES_KHR,
-                next: ptr::null_mut(),
-                cooperative_matrix: vk::TRUE,
-                ..Default::default()
-            });
-            feat.next = head as *mut _;
-            head = (&*feat) as *const _ as *mut c_void;
-            holders.push(feat);
+            coop_matrix_feat.next = head;
+            head = ptr::from_mut(&mut coop_matrix_feat).cast();
         }
 
-        if let Some(nv2) = &self.cooperative_matrix_nv2 {
-            let mut feat = Box::new(vk::PhysicalDeviceCooperativeMatrix2FeaturesNV {
+        let mut coop_matrix_nv2_feat = self.cooperative_matrix_nv2.as_ref().map(|nv2| {
+            vk::PhysicalDeviceCooperativeMatrix2FeaturesNV {
                 s_type: vk::StructureType::PHYSICAL_DEVICE_COOPERATIVE_MATRIX_2_FEATURES_NV,
                 next: ptr::null_mut(),
                 cooperative_matrix_workgroup_scope: bool_to_vk_bool32(nv2.features.workgroup_scope),
@@ -239,124 +207,102 @@ impl VkExtensions {
                     nv2.features.tensor_addressing,
                 ),
                 cooperative_matrix_block_loads: bool_to_vk_bool32(nv2.features.block_loads),
-            });
-            feat.next = head as *mut _;
-            head = (&*feat) as *const _ as *mut c_void;
-            holders.push(feat);
+            }
+        });
+        if let Some(feat) = &mut coop_matrix_nv2_feat {
+            feat.next = head;
+            head = ptr::from_mut(feat).cast();
         }
 
-        if self.shader_float_16_int8 {
-            let mut feat = Box::new(vk::PhysicalDeviceShaderFloat16Int8Features {
-                s_type: vk::StructureType::PHYSICAL_DEVICE_SHADER_FLOAT16_INT8_FEATURES,
-                next: ptr::null_mut(),
-                shader_float16: vk::TRUE,
-                shader_int8: vk::TRUE,
-            });
-            feat.next = head as *mut _;
-            head = (&*feat) as *const _ as *mut c_void;
-            holders.push(feat);
-        }
-
-        if self.storage_16bit {
-            let mut feat = Box::new(vk::PhysicalDevice16BitStorageFeatures {
-                s_type: vk::StructureType::PHYSICAL_DEVICE_16BIT_STORAGE_FEATURES,
-                next: ptr::null_mut(),
-                storage_buffer_16bit_access: vk::TRUE,
-                uniform_and_storage_buffer_16bit_access: vk::TRUE,
-                storage_push_constant16: vk::FALSE,
-                storage_input_output16: vk::FALSE,
-            });
-            feat.next = head as *mut _;
-            head = (&*feat) as *const _ as *mut c_void;
-            holders.push(feat);
-        }
-
-        if self.shader_bfloat16 {
-            let mut feat = Box::new(vk::PhysicalDeviceShaderBfloat16FeaturesKHR {
-                s_type: vk::StructureType::PHYSICAL_DEVICE_SHADER_BFLOAT16_FEATURES_KHR,
-                next: ptr::null_mut(),
-                shader_b_float16_type: vk::TRUE,
-                shader_b_float_16dot_product: vk::FALSE,
-                shader_b_float16_cooperative_matrix: vk::TRUE,
-            });
-            feat.next = head as *mut _;
-            head = (&*feat) as *const _ as *mut c_void;
-            holders.push(feat);
-        }
-
-        if self.shader_atomic_float {
-            let mut feat = Box::new(vk::PhysicalDeviceShaderAtomicFloatFeaturesEXT {
-                s_type: vk::StructureType::PHYSICAL_DEVICE_SHADER_ATOMIC_FLOAT_FEATURES_EXT,
-                next: ptr::null_mut(),
-                shader_buffer_float32_atomic_add: vk::TRUE,
-                shader_buffer_float64_atomic_add: vk::TRUE,
-                ..Default::default()
-            });
-            feat.next = head as *mut _;
-            head = (&*feat) as *const _ as *mut c_void;
-            holders.push(feat);
-        }
-
-        if self.shader_atomic_float2 {
-            let mut feat = Box::new(vk::PhysicalDeviceShaderAtomicFloat2FeaturesEXT {
-                s_type: vk::StructureType::PHYSICAL_DEVICE_SHADER_ATOMIC_FLOAT_2_FEATURES_EXT,
-                next: ptr::null_mut(),
-                shader_buffer_float16_atomic_add: vk::TRUE,
-                ..Default::default()
-            });
-            feat.next = head as *mut _;
-            head = (&*feat) as *const _ as *mut c_void;
-            holders.push(feat);
-        }
-
-        let mut bda_feat = Box::new(vk::PhysicalDeviceBufferDeviceAddressFeatures {
-            s_type: vk::StructureType::PHYSICAL_DEVICE_BUFFER_DEVICE_ADDRESS_FEATURES,
+        let mut float16_int8_feat = vk::PhysicalDeviceShaderFloat16Int8Features {
+            s_type: vk::StructureType::PHYSICAL_DEVICE_SHADER_FLOAT16_INT8_FEATURES,
             next: ptr::null_mut(),
+            shader_float16: vk::TRUE,
+            shader_int8: vk::TRUE,
+        };
+        if self.shader_float_16_int8 {
+            float16_int8_feat.next = head;
+            head = ptr::from_mut(&mut float16_int8_feat).cast();
+        }
+
+        let mut storage_16bit_feat = vk::PhysicalDevice16BitStorageFeatures {
+            s_type: vk::StructureType::PHYSICAL_DEVICE_16BIT_STORAGE_FEATURES,
+            next: ptr::null_mut(),
+            storage_buffer_16bit_access: vk::TRUE,
+            uniform_and_storage_buffer_16bit_access: vk::TRUE,
+            storage_push_constant16: vk::FALSE,
+            storage_input_output16: vk::FALSE,
+        };
+        if self.storage_16bit {
+            storage_16bit_feat.next = head;
+            head = ptr::from_mut(&mut storage_16bit_feat).cast();
+        }
+
+        let mut bfloat16_feat = vk::PhysicalDeviceShaderBfloat16FeaturesKHR {
+            s_type: vk::StructureType::PHYSICAL_DEVICE_SHADER_BFLOAT16_FEATURES_KHR,
+            next: ptr::null_mut(),
+            shader_b_float16_type: vk::TRUE,
+            shader_b_float_16dot_product: vk::FALSE,
+            shader_b_float16_cooperative_matrix: vk::TRUE,
+        };
+        if self.shader_bfloat16 {
+            bfloat16_feat.next = head;
+            head = ptr::from_mut(&mut bfloat16_feat).cast();
+        }
+
+        let mut atomic_float_feat = vk::PhysicalDeviceShaderAtomicFloatFeaturesEXT {
+            s_type: vk::StructureType::PHYSICAL_DEVICE_SHADER_ATOMIC_FLOAT_FEATURES_EXT,
+            next: ptr::null_mut(),
+            shader_buffer_float32_atomic_add: vk::TRUE,
+            ..Default::default()
+        };
+        if self.shader_atomic_float {
+            atomic_float_feat.next = head;
+            head = ptr::from_mut(&mut atomic_float_feat).cast();
+        }
+
+        let mut atomic_float2_feat = vk::PhysicalDeviceShaderAtomicFloat2FeaturesEXT {
+            s_type: vk::StructureType::PHYSICAL_DEVICE_SHADER_ATOMIC_FLOAT_2_FEATURES_EXT,
+            next: ptr::null_mut(),
+            shader_buffer_float16_atomic_add: vk::TRUE,
+            ..Default::default()
+        };
+        if self.shader_atomic_float2 {
+            atomic_float2_feat.next = head;
+            head = ptr::from_mut(&mut atomic_float2_feat).cast();
+        }
+
+        let mut bda_feat = vk::PhysicalDeviceBufferDeviceAddressFeatures {
+            s_type: vk::StructureType::PHYSICAL_DEVICE_BUFFER_DEVICE_ADDRESS_FEATURES,
+            next: head,
             buffer_device_address: vk::TRUE,
             buffer_device_address_capture_replay: vk::FALSE,
             buffer_device_address_multi_device: vk::FALSE,
-        });
-        bda_feat.next = head as *mut _;
-        head = (&*bda_feat) as *const _ as *mut c_void;
-        holders.push(bda_feat);
+        };
+        head = ptr::from_mut(&mut bda_feat).cast();
 
-        let mut sync2_feat = Box::new(vk::PhysicalDeviceSynchronization2Features {
+        let mut sync2_feat = vk::PhysicalDeviceSynchronization2Features {
             s_type: vk::StructureType::PHYSICAL_DEVICE_SYNCHRONIZATION_2_FEATURES,
-            next: ptr::null_mut(),
+            next: head,
             synchronization2: vk::TRUE,
-        });
-        sync2_feat.next = head as *mut _;
-        head = (&*sync2_feat) as *const _ as *mut c_void;
-        holders.push(sync2_feat);
+        };
+        head = ptr::from_mut(&mut sync2_feat).cast();
 
-        let mut timeline_feat = Box::new(vk::PhysicalDeviceTimelineSemaphoreFeatures {
+        let mut timeline_feat = vk::PhysicalDeviceTimelineSemaphoreFeatures {
             s_type: vk::StructureType::PHYSICAL_DEVICE_TIMELINE_SEMAPHORE_FEATURES,
-            next: ptr::null_mut(),
+            next: head,
             timeline_semaphore: vk::TRUE,
-        });
-        timeline_feat.next = head as *mut _;
-        head = (&*timeline_feat) as *const _ as *mut c_void;
-        holders.push(timeline_feat);
+        };
+        head = ptr::from_mut(&mut timeline_feat).cast();
 
         let features = vk::PhysicalDeviceFeatures {
             shader_int64: vk::TRUE,
-            shader_float64: vk::TRUE,
             shader_int16: vk::TRUE,
             ..Default::default()
         };
 
-        DeviceCreateExtras {
-            name_ptrs: self
-                .enabled_extension_names()
-                .iter()
-                .map(|s| s.as_ptr())
-                .collect(),
-            pnext: DevicePNext {
-                ptr: head,
-                _holders: holders,
-            },
-            features,
-        }
+        let extension_names = self.enabled_extension_names();
+        f(head as *const c_void, &extension_names, &features)
     }
 
     pub fn coop_matrix_shapes(&self) -> Option<Vec<CoopMatrixShape>> {
@@ -377,7 +323,7 @@ impl VkExtensions {
 
     pub fn supports_atomic_float(&self, dtype: DataType) -> bool {
         match dtype {
-            DataType::Float | DataType::Double => self.shader_atomic_float,
+            DataType::Float => self.shader_atomic_float,
             DataType::Float16 => self.shader_atomic_float2,
             _ => false,
         }

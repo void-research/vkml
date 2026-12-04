@@ -3,7 +3,6 @@ use crate::{
     tensor::TensorDesc,
     tensor_graph::{TensorGraph, TensorId},
     utils::{OnnxAutoPad, error::VKMLError},
-    weight_initialiser::Initialiser,
 };
 use onnx_extractor::{Model, Operation, TensorData};
 use std::collections::HashMap;
@@ -12,9 +11,9 @@ use std::collections::HashMap;
 pub fn parse_onnx_model(
     onnx_model: Model,
     batch_size: i64,
-) -> Result<(TensorGraph, Vec<Initialiser>), VKMLError> {
+) -> Result<(TensorGraph, Vec<Option<TensorData>>), VKMLError> {
     let mut tensor_descs = Vec::new();
-    let mut initialisers = Vec::new();
+    let mut initialisers: Vec<Option<TensorData>> = Vec::new();
     let mut operations: Vec<Instruction> = Vec::new();
     let mut tensor_name_to_id: HashMap<String, TensorId> = HashMap::new();
 
@@ -35,26 +34,17 @@ pub fn parse_onnx_model(
         let onnx_tensor_desc = TensorDesc::new(dims, onnx_tensor.data_type());
         memory_requirements += onnx_tensor_desc.size_in_bytes();
 
-        tensor_descs.push(onnx_tensor_desc.clone());
+        let initialiser = if onnx_tensor.has_data() {
+            Some(onnx_tensor.into_data().map_err(|e| {
+                VKMLError::OnnxImporter(format!("Failed to load tensor '{name}': {e}"))
+            })?)
+        } else {
+            None
+        };
 
-        // Extract tensor data using into_data() for zero-copy
-        let initialiser = onnx_tensor
-            .into_data()
-            .ok()
-            .map(|data| match data {
-                TensorData::Raw(bytes) => Initialiser::Bytes(bytes),
-                TensorData::Strings(parts) => Initialiser::VecBytes(parts),
-                TensorData::F32(v) => Initialiser::VecF32(v),
-                TensorData::F64(v) => Initialiser::VecF64(v),
-                TensorData::I32(v) => Initialiser::VecI32(v),
-                TensorData::I64(v) => Initialiser::VecI64(v),
-                TensorData::U64(v) => Initialiser::VecU64(v),
-            })
-            .unwrap_or(Initialiser::None);
-
+        tensor_descs.push(onnx_tensor_desc);
         initialisers.push(initialiser);
-
-        tensor_name_to_id.insert(name.clone(), tensor_descs.len() - 1);
+        tensor_name_to_id.insert(name, tensor_descs.len() - 1);
     }
 
     // Create operations from ONNX nodes; fail fast if an op isn't supported
@@ -87,7 +77,6 @@ pub fn parse_onnx_model(
             operations,
             input_tensor_ids,
             output_tensor_ids,
-            operation_to_device: Vec::new(),
             memory_requirements,
         },
         initialisers,
@@ -97,7 +86,7 @@ pub fn parse_onnx_model(
 fn convert_onnx_operation_to_instruction(
     mut onnx_op: Operation,
     tensor_map: &HashMap<String, TensorId>,
-    initialisers: &[Initialiser],
+    initialisers: &[Option<TensorData>],
     tensor_descs: &[TensorDesc],
 ) -> Result<Instruction, VKMLError> {
     // Resolve tensor names to IDs
@@ -477,18 +466,28 @@ fn convert_onnx_operation_to_instruction(
     }
 }
 
-fn initialiser_to_i64_vec(init: &Initialiser, op_name: &str) -> Result<Vec<i64>, VKMLError> {
-    let raw = init.as_slice();
-    if !raw.len().is_multiple_of(8) {
-        return Err(VKMLError::OnnxImporter(format!(
-            "{}: initializer raw byte length must be multiple of 8",
-            op_name
-        )));
+fn initialiser_to_i64_vec(init: &Option<TensorData>, op_name: &str) -> Result<Vec<i64>, VKMLError> {
+    let data = init.as_ref().ok_or_else(|| {
+        VKMLError::OnnxImporter(format!("{op_name}: expected constant initializer"))
+    })?;
+    match data {
+        TensorData::I64(v) => Ok(v.clone()),
+        TensorData::Raw(raw) => {
+            let raw = raw.as_ref();
+            if !raw.len().is_multiple_of(8) {
+                return Err(VKMLError::OnnxImporter(format!(
+                    "{op_name}: initializer raw byte length must be multiple of 8"
+                )));
+            }
+            Ok(raw
+                .as_chunks::<8>()
+                .0
+                .iter()
+                .map(|chunk| i64::from_le_bytes(*chunk))
+                .collect())
+        }
+        _ => Err(VKMLError::OnnxImporter(format!(
+            "{op_name}: unsupported initializer data type for i64 values"
+        ))),
     }
-    Ok(raw
-        .as_chunks::<8>()
-        .0
-        .iter()
-        .map(|chunk| i64::from_le_bytes(*chunk))
-        .collect())
 }

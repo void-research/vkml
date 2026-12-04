@@ -1,28 +1,31 @@
-use crate::VKMLError;
+use vulkanalia::vk;
+
 use crate::{
-    ComputeManager,
-    instruction::{Dispatch, VkOperation},
-    tensor::ComputeTarget,
-    tensor_graph::TensorId,
+    VKMLError,
+    gpu::Gpu,
+    tensor::{TensorId, TensorStore},
 };
 
-pub fn select_operation(
+pub fn record_gpu(
     inputs: &[TensorId],
     outputs: &[TensorId],
-    target: &ComputeTarget,
-    _cm: &ComputeManager,
-) -> Result<Option<Dispatch>, VKMLError> {
+    gpu: &Gpu,
+    cb: vk::CommandBuffer,
+    tensors: &TensorStore,
+) -> Result<(), VKMLError> {
     let (src, dst) = (inputs[0], outputs[0]);
-    match target {
-        ComputeTarget::Cpu => Ok(Some(Dispatch::Cpu)),
-        ComputeTarget::Gpu(_) => Ok(Some(Dispatch::Gpu(VkOperation::Copy { src, dst }))),
-    }
+    gpu.record_copy(
+        cb,
+        tensors.read(src).get_gpu_memory_or_panic(),
+        tensors.read(dst).get_gpu_memory_or_panic(),
+    );
+    Ok(())
 }
 
-pub fn execute_cpu(inputs: &[TensorId], outputs: &[TensorId], cm: &ComputeManager) {
+pub fn execute_cpu(inputs: &[TensorId], outputs: &[TensorId], tensors: &TensorStore) {
     let (src, dst) = (inputs[0], outputs[0]);
-    let src_tensor = cm.tensor_read(src);
-    let dst_tensor = cm.tensor_write(dst);
+    let src_tensor = tensors.read(src);
+    let dst_tensor = tensors.write(dst);
 
     dst_tensor.write(&src_tensor.read());
 }

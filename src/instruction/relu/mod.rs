@@ -1,66 +1,75 @@
 mod f32_f32_cpu;
 
-use crate::ComputeManager;
 use crate::VKMLError;
+use crate::gpu::Gpu;
 use crate::gpu::shader::{Shader, shader};
-use crate::instruction::{Dispatch, PushConstants, VkOperation, relu::f32_f32_cpu::f32_f32_cpu};
-use crate::tensor::ComputeTarget;
-use crate::tensor_graph::TensorId;
+use crate::instruction::{PushConstants, relu::f32_f32_cpu::f32_f32_cpu};
+use crate::tensor::{ComputeTarget, TensorDesc, TensorId, TensorStore};
 use crate::utils::math::{broadcast_shape, broadcast_strides};
 use onnx_extractor::DataType;
+use vulkanalia::vk;
 
 pub static SHADER: Shader = shader!("relu");
 
-pub fn select_operation(
+pub fn supports(
     inputs: &[TensorId],
     outputs: &[TensorId],
     target: &ComputeTarget,
-    cm: &ComputeManager,
-) -> Result<Option<Dispatch>, VKMLError> {
+    descs: &[TensorDesc],
+) -> Result<bool, VKMLError> {
     let (src, dst) = (inputs[0], outputs[0]);
-    let src_desc = cm.tensor_desc(src);
-    let dst_desc = cm.tensor_desc(dst);
-    let dst_dtype = dst_desc.data_type();
+    let src_dtype = descs[src].data_type();
+    let dst_dtype = descs[dst].data_type();
 
     match target {
         ComputeTarget::Gpu(gpu) => {
-            if src_desc.data_type() != dst_dtype {
-                return Ok(None);
-            }
-
-            let Some(spv) = gpu.get_spirv(&SHADER, dst_dtype) else {
-                return Ok(None);
-            };
-
-            let num_elements = dst_desc.num_elements() as u32;
-            let local_size = gpu.workgroup_size_1d();
-
-            Ok(Some(Dispatch::Gpu(VkOperation::Compute {
-                spv,
-                local_size,
-                work_size: [num_elements, 1, 1],
-                push_constants: PushConstants::new()
-                    .buffer(src)
-                    .buffer(dst)
-                    .push(num_elements),
-            })))
+            Ok(src_dtype == dst_dtype && gpu.get_spirv(&SHADER, dst_dtype).is_some())
         }
-        ComputeTarget::Cpu => {
-            if src_desc.data_type() == DataType::Float && dst_dtype == DataType::Float {
-                Ok(Some(Dispatch::Cpu))
-            } else {
-                Ok(None)
-            }
-        }
+        ComputeTarget::Cpu => Ok(src_dtype == DataType::Float && dst_dtype == DataType::Float),
     }
 }
 
-pub fn execute_cpu(inputs: &[TensorId], outputs: &[TensorId], cm: &ComputeManager) {
+pub fn record_gpu(
+    inputs: &[TensorId],
+    outputs: &[TensorId],
+    gpu: &Gpu,
+    cb: vk::CommandBuffer,
+    tensors: &TensorStore,
+) -> Result<(), VKMLError> {
+    let (src, dst) = (inputs[0], outputs[0]);
+    let dst_desc = tensors.read(dst).desc();
+    let dst_dtype = dst_desc.data_type();
+
+    let spv = gpu.get_spirv(&SHADER, dst_dtype).ok_or_else(|| {
+        VKMLError::Instruction(format!(
+            "ReLU: unsupported dtype {:?} on {}",
+            dst_dtype,
+            gpu.device_name()
+        ))
+    })?;
+
+    let num_elements = dst_desc.num_elements() as u32;
+    let push_constants = PushConstants::new()
+        .push(tensors.gpu_addr(src))
+        .push(tensors.gpu_addr(dst))
+        .push(num_elements);
+
+    gpu.record_dispatch(
+        cb,
+        spv,
+        gpu.workgroup_size_1d(),
+        [num_elements, 1, 1],
+        push_constants.as_bytes(),
+    );
+    Ok(())
+}
+
+pub fn execute_cpu(inputs: &[TensorId], outputs: &[TensorId], tensors: &TensorStore) {
     let (src, dst) = (inputs[0], outputs[0]);
     assert!(src != dst, "Cannot use ReLU for in-place operation");
 
-    let src_tensor = cm.tensor_read(src);
-    let dst_tensor = cm.tensor_write(dst);
+    let src_tensor = tensors.read(src);
+    let dst_tensor = tensors.write(dst);
 
     let a = src_tensor.desc().dims();
     let c = dst_tensor.desc().dims().to_vec();

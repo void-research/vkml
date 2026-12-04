@@ -1,20 +1,10 @@
-use crate::{
-    compute::compute_manager::ComputeManager,
-    scheduler::{create_execution_plan, execution_plan::Executor},
-    tensor::ComputeTarget,
-};
+use crate::{compute::compute_manager::ComputeManager, scheduler::execution_plan::Executor};
 use std::collections::HashSet;
 
 pub fn print_tensor_flow(cm: &ComputeManager) {
     println!("\n=== TENSOR GRAPH VISUALISATION ===\n");
 
-    let plan = match create_execution_plan(cm) {
-        Ok(p) => p,
-        Err(e) => {
-            eprintln!("Failed to create execution plan: {:?}", e);
-            return;
-        }
-    };
+    let plan = cm.execution_plan();
 
     println!("Execution Plan: {} chunks", plan.chunks.len());
     println!("{:-<100}", "");
@@ -62,24 +52,16 @@ pub fn print_tensor_flow(cm: &ComputeManager) {
                 println!("  === Layer {} ({} ops) ===", layer_idx, layer.len());
             }
             for &op_id in layer {
-                let instruction = format!("{:?}", cm.tensor_graph.operations[op_id]);
+                let instruction = &cm.tensor_graph.operations[op_id];
 
-                let dev_str = match cm.tensor_graph.operation_to_device.get(op_id) {
-                    Some(ComputeTarget::Cpu) => "CPU",
-                    Some(ComputeTarget::Gpu(gpu)) => gpu.device_name(),
-                    None => "Unallocated",
-                };
+                println!("  Operation {} (Device: {})", op_id, device_str);
+                println!("  Instruction: {:?}", instruction);
 
-                println!("  Operation {} (Device: {})", op_id, dev_str);
-                println!("  Instruction: {}", instruction);
-
-                let inputs = cm.tensor_graph.get_operation_inputs(op_id);
                 println!("  Inputs:");
-                for &input in inputs {
+                for &input in &instruction.inputs {
                     let tensor = cm.tensor_read(input);
                     let dtype = format!("{:?}", tensor.desc().data_type());
                     let shape = format!("{:?}", tensor.desc().dims());
-
                     let location = tensor.device_name();
 
                     let producers: String = cm
@@ -104,13 +86,11 @@ pub fn print_tensor_flow(cm: &ComputeManager) {
                     );
                 }
 
-                let outputs = cm.tensor_graph.get_operation_outputs(op_id);
                 println!("  Outputs:");
-                for &output in outputs {
+                for &output in &instruction.outputs {
                     let tensor = cm.tensor_read(output);
                     let dtype = format!("{:?}", tensor.desc().data_type());
                     let shape = format!("{:?}", tensor.desc().dims());
-
                     let location = tensor.device_name();
 
                     let consumers: Vec<String> = cm

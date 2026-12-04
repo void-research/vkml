@@ -32,8 +32,12 @@ pub use transfer::TransferToDevice;
 
 pub use crate::gpu::PushConstants;
 
+use vulkanalia::vk;
+
 use crate::{
-    ComputeManager, tensor::ComputeTarget, tensor_graph::TensorId, utils::error::VKMLError,
+    gpu::Gpu,
+    tensor::{ComputeTarget, TensorDesc, TensorId, TensorStore},
+    utils::{Optimisations, error::VKMLError},
 };
 
 #[derive(Debug)]
@@ -68,84 +72,91 @@ pub enum Op {
 }
 
 impl Instruction {
-    pub fn select_operation(
+    pub fn supports(
         &self,
         target: &ComputeTarget,
-        cm: &ComputeManager,
-    ) -> Result<Option<Dispatch>, VKMLError> {
+        descs: &[TensorDesc],
+    ) -> Result<bool, VKMLError> {
         match &self.op {
-            Op::Add => add::select_operation(&self.inputs, &self.outputs, target, cm),
-            Op::Concat(op) => op.select_operation(&self.inputs, &self.outputs, target, cm),
-            Op::Conv(op) => op.select_operation(&self.inputs, &self.outputs, target, cm),
-            Op::Div => div::select_operation(&self.inputs, &self.outputs, target, cm),
-            Op::Expand(op) => op.select_operation(&self.inputs, &self.outputs, target, cm),
-            Op::Gemm(op) => op.select_operation(&self.inputs, &self.outputs, target, cm),
-            Op::Identity => identity::select_operation(&self.inputs, &self.outputs, target, cm),
-            Op::MatMul => matmul::select_operation(&self.inputs, &self.outputs, target, cm),
-            Op::Max => max::select_operation(&self.inputs, &self.outputs, target, cm),
-            Op::MaxPool(op) => op.select_operation(&self.inputs, &self.outputs, target, cm),
-            Op::Min => min::select_operation(&self.inputs, &self.outputs, target, cm),
-            Op::Mul => mul::select_operation(&self.inputs, &self.outputs, target, cm),
-            Op::ReduceMean(op) => op.select_operation(&self.inputs, &self.outputs, target, cm),
-            Op::ReLU => relu::select_operation(&self.inputs, &self.outputs, target, cm),
-            Op::Reshape(op) => op.select_operation(&self.inputs, &self.outputs, target, cm),
-            Op::Shape(op) => op.select_operation(&self.inputs, &self.outputs, target, cm),
-            Op::Sigmoid => sigmoid::select_operation(&self.inputs, &self.outputs, target, cm),
-            Op::Softmax(op) => op.select_operation(&self.inputs, &self.outputs, target, cm),
-            Op::Sub => sub::select_operation(&self.inputs, &self.outputs, target, cm),
-            Op::TransferToDevice(op) => {
-                op.select_operation(&self.inputs, &self.outputs, target, cm)
-            }
+            Op::Add => add::supports(&self.inputs, &self.outputs, target, descs),
+            Op::Concat(op) => op.supports(&self.inputs, &self.outputs, target, descs),
+            Op::Conv(op) => op.supports(&self.inputs, &self.outputs, target, descs),
+            Op::Div => div::supports(&self.inputs, &self.outputs, target, descs),
+            Op::Expand(op) => op.supports(&self.inputs, &self.outputs, target, descs),
+            Op::Gemm(op) => op.supports(&self.inputs, &self.outputs, target, descs),
+            Op::Identity => Ok(true),
+            Op::MatMul => matmul::supports(&self.inputs, &self.outputs, target, descs),
+            Op::Max => max::supports(&self.inputs, &self.outputs, target, descs),
+            Op::MaxPool(op) => op.supports(&self.inputs, &self.outputs, target, descs),
+            Op::Min => min::supports(&self.inputs, &self.outputs, target, descs),
+            Op::Mul => mul::supports(&self.inputs, &self.outputs, target, descs),
+            Op::ReduceMean(op) => op.supports(&self.inputs, &self.outputs, target, descs),
+            Op::ReLU => relu::supports(&self.inputs, &self.outputs, target, descs),
+            Op::Reshape(_) => Ok(true),
+            Op::Shape(op) => op.supports(&self.inputs, &self.outputs, target, descs),
+            Op::Sigmoid => sigmoid::supports(&self.inputs, &self.outputs, target, descs),
+            Op::Softmax(op) => op.supports(&self.inputs, &self.outputs, target, descs),
+            Op::Sub => sub::supports(&self.inputs, &self.outputs, target, descs),
+            Op::TransferToDevice(_) => Ok(matches!(target, ComputeTarget::Cpu)),
         }
     }
 
-    pub fn execute_cpu(&self, cm: &ComputeManager) {
+    pub fn record_gpu(
+        &self,
+        gpu: &Gpu,
+        cb: vk::CommandBuffer,
+        tensors: &TensorStore,
+        opts: &Optimisations,
+    ) -> Result<(), VKMLError> {
         match &self.op {
-            Op::Add => add::execute_cpu(&self.inputs, &self.outputs, cm),
-            Op::Concat(op) => op.execute_cpu(&self.inputs, &self.outputs, cm),
-            Op::Conv(op) => op.execute_cpu(&self.inputs, &self.outputs, cm),
-            Op::Div => div::execute_cpu(&self.inputs, &self.outputs, cm),
-            Op::Expand(op) => op.execute_cpu(&self.inputs, &self.outputs, cm),
-            Op::Gemm(op) => op.execute_cpu(&self.inputs, &self.outputs, cm),
-            Op::Identity => identity::execute_cpu(&self.inputs, &self.outputs, cm),
-            Op::MatMul => matmul::execute_cpu(&self.inputs, &self.outputs, cm),
-            Op::Max => max::execute_cpu(&self.inputs, &self.outputs, cm),
-            Op::MaxPool(op) => op.execute_cpu(&self.inputs, &self.outputs, cm),
-            Op::Min => min::execute_cpu(&self.inputs, &self.outputs, cm),
-            Op::Mul => mul::execute_cpu(&self.inputs, &self.outputs, cm),
-            Op::ReduceMean(op) => op.execute_cpu(&self.inputs, &self.outputs, cm),
-            Op::ReLU => relu::execute_cpu(&self.inputs, &self.outputs, cm),
-            Op::Reshape(op) => op.execute_cpu(&self.inputs, &self.outputs, cm),
-            Op::Shape(op) => op.execute_cpu(&self.inputs, &self.outputs, cm),
-            Op::Sigmoid => sigmoid::execute_cpu(&self.inputs, &self.outputs, cm),
-            Op::Softmax(op) => op.execute_cpu(&self.inputs, &self.outputs, cm),
-            Op::Sub => sub::execute_cpu(&self.inputs, &self.outputs, cm),
-            Op::TransferToDevice(op) => op.execute_cpu(&self.inputs, &self.outputs, cm),
+            Op::Add => add::record_gpu(&self.inputs, &self.outputs, gpu, cb, tensors),
+            Op::Conv(op) => op.record_gpu(&self.inputs, &self.outputs, gpu, cb, tensors, opts),
+            Op::Div => div::record_gpu(&self.inputs, &self.outputs, gpu, cb, tensors),
+            Op::Expand(op) => op.record_gpu(&self.inputs, &self.outputs, gpu, cb, tensors),
+            Op::Gemm(op) => op.record_gpu(&self.inputs, &self.outputs, gpu, cb, tensors),
+            Op::Identity => identity::record_gpu(&self.inputs, &self.outputs, gpu, cb, tensors),
+            Op::MatMul => matmul::record_gpu(&self.inputs, &self.outputs, gpu, cb, tensors),
+            Op::Max => max::record_gpu(&self.inputs, &self.outputs, gpu, cb, tensors),
+            Op::MaxPool(op) => op.record_gpu(&self.inputs, &self.outputs, gpu, cb, tensors),
+            Op::Min => min::record_gpu(&self.inputs, &self.outputs, gpu, cb, tensors),
+            Op::Mul => mul::record_gpu(&self.inputs, &self.outputs, gpu, cb, tensors),
+            Op::ReduceMean(op) => op.record_gpu(&self.inputs, &self.outputs, gpu, cb, tensors),
+            Op::ReLU => relu::record_gpu(&self.inputs, &self.outputs, gpu, cb, tensors),
+            Op::Reshape(op) => op.record_gpu(&self.inputs, &self.outputs, gpu, cb, tensors),
+            Op::Shape(op) => op.record_gpu(&self.inputs, &self.outputs, gpu, cb, tensors),
+            Op::Sigmoid => sigmoid::record_gpu(&self.inputs, &self.outputs, gpu, cb, tensors),
+            Op::Softmax(op) => op.record_gpu(&self.inputs, &self.outputs, gpu, cb, tensors),
+            Op::Sub => sub::record_gpu(&self.inputs, &self.outputs, gpu, cb, tensors),
+            Op::Concat(_) | Op::TransferToDevice(_) => Err(VKMLError::Instruction(format!(
+                "Cannot record CPU-only instruction {:?} on {}",
+                self,
+                gpu.device_name()
+            ))),
         }
     }
-}
 
-pub enum Dispatch {
-    Gpu(VkOperation),
-    Cpu,
-}
-
-pub enum VkOperation {
-    Compute {
-        spv: &'static [u8],
-        local_size: [u32; 3],
-        work_size: [u32; 3],
-        push_constants: PushConstants,
-    },
-    ClearAndCompute {
-        clear_dst: TensorId,
-        spv: &'static [u8],
-        local_size: [u32; 3],
-        work_size: [u32; 3],
-        push_constants: PushConstants,
-    },
-    Copy {
-        src: TensorId,
-        dst: TensorId,
-    },
+    pub fn execute_cpu(&self, tensors: &TensorStore) {
+        match &self.op {
+            Op::Add => add::execute_cpu(&self.inputs, &self.outputs, tensors),
+            Op::Concat(op) => op.execute_cpu(&self.inputs, &self.outputs, tensors),
+            Op::Conv(op) => op.execute_cpu(&self.inputs, &self.outputs, tensors),
+            Op::Div => div::execute_cpu(&self.inputs, &self.outputs, tensors),
+            Op::Expand(op) => op.execute_cpu(&self.inputs, &self.outputs, tensors),
+            Op::Gemm(op) => op.execute_cpu(&self.inputs, &self.outputs, tensors),
+            Op::Identity => identity::execute_cpu(&self.inputs, &self.outputs, tensors),
+            Op::MatMul => matmul::execute_cpu(&self.inputs, &self.outputs, tensors),
+            Op::Max => max::execute_cpu(&self.inputs, &self.outputs, tensors),
+            Op::MaxPool(op) => op.execute_cpu(&self.inputs, &self.outputs, tensors),
+            Op::Min => min::execute_cpu(&self.inputs, &self.outputs, tensors),
+            Op::Mul => mul::execute_cpu(&self.inputs, &self.outputs, tensors),
+            Op::ReduceMean(op) => op.execute_cpu(&self.inputs, &self.outputs, tensors),
+            Op::ReLU => relu::execute_cpu(&self.inputs, &self.outputs, tensors),
+            Op::Reshape(op) => op.execute_cpu(&self.inputs, &self.outputs, tensors),
+            Op::Shape(op) => op.execute_cpu(&self.inputs, &self.outputs, tensors),
+            Op::Sigmoid => sigmoid::execute_cpu(&self.inputs, &self.outputs, tensors),
+            Op::Softmax(op) => op.execute_cpu(&self.inputs, &self.outputs, tensors),
+            Op::Sub => sub::execute_cpu(&self.inputs, &self.outputs, tensors),
+            Op::TransferToDevice(op) => op.execute_cpu(&self.inputs, &self.outputs, tensors),
+        }
+    }
 }

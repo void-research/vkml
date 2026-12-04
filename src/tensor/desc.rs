@@ -57,50 +57,8 @@ impl TensorDesc {
         Ok(())
     }
 
-    // Check if this shape can be reshaped to another
-    pub fn is_reshapable_to(&self, other: &Self) -> bool {
-        self.num_elements() == other.num_elements()
-    }
-
     // Calculate strides for row-major memory layout
     pub fn strides(&self) -> Vec<usize> {
         strides(&self.dims)
-    }
-
-    // Flatten to 1D
-    pub fn flatten(&self) -> Self {
-        Self {
-            dims: vec![self.num_elements() as i64],
-            data_type: self.data_type,
-        }
-    }
-
-    pub fn calculate_fan_in_out(&self) -> (usize, usize) {
-        // For 1D tensors, assume bias vector or similar
-        if self.dims.len() == 1 {
-            return (1, self.dims[0] as usize);
-        }
-
-        // First dimension is typically output features
-        let out_features = self.dims[0] as usize;
-
-        // Second dimension is typically input features
-        let in_features = if self.dims.len() > 1 {
-            self.dims[1] as usize
-        } else {
-            1
-        };
-
-        // Any remaining dimensions represent the kernel/spatial dimensions
-        // Calculate their product
-        let kernel_size: usize = if self.dims.len() > 2 {
-            product(&self.dims[2..])
-        } else {
-            1
-        };
-
-        // fan_in = input_features × kernel_size
-        // fan_out = output_features × kernel_size
-        (in_features * kernel_size, out_features * kernel_size)
     }
 }

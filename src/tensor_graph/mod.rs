@@ -1,19 +1,12 @@
-use crate::{
-    instruction::Instruction,
-    tensor::{ComputeTarget, TensorDesc},
-};
+use crate::{instruction::Instruction, tensor::TensorDesc};
+
+pub use crate::tensor::TensorId;
 
 // Unique identifier for a tensor operation
 pub type OperationId = usize;
 
-// Unique identifier for a tensor
-pub type TensorId = usize;
-
-/// Cached dependency graph information for operations.
-/// Built once and reused by allocation and execution planning.
 pub struct DependencyGraph {
     pub predecessors: Vec<Vec<OperationId>>,
-    pub successors: Vec<Vec<OperationId>>,
     pub topological_order: Vec<OperationId>,
 }
 
@@ -24,8 +17,6 @@ pub struct TensorGraph {
     // Graph entry and exit points (indices into tensor_descs)
     pub input_tensor_ids: Vec<TensorId>,
     pub output_tensor_ids: Vec<TensorId>,
-
-    pub operation_to_device: Vec<ComputeTarget>,
 
     pub memory_requirements: usize,
 }
@@ -114,15 +105,8 @@ impl TensorGraph {
 
         DependencyGraph {
             predecessors,
-            successors,
             topological_order: ordered,
         }
-    }
-
-    pub fn get_instruction_or_panic(&self, idx: usize) -> &Instruction {
-        self.operations
-            .get(idx)
-            .unwrap_or_else(|| panic!("Instruction index {} is out of bounds", idx))
     }
 
     // Get all operations that produce a given tensor
@@ -153,20 +137,6 @@ impl TensorGraph {
                 }
             })
             .collect()
-    }
-
-    // Get all input tensors for a given operation
-    pub fn get_operation_inputs(&self, op_idx: usize) -> &[TensorId] {
-        self.operations
-            .get(op_idx)
-            .map_or(&[], |op| op.inputs.as_slice())
-    }
-
-    // Get all output tensors for a given operation
-    pub fn get_operation_outputs(&self, op_idx: usize) -> &[TensorId] {
-        self.operations
-            .get(op_idx)
-            .map_or(&[], |op| op.outputs.as_slice())
     }
 
     pub fn get_input_tensor_ids(&self) -> &[TensorId] {

@@ -1,7 +1,7 @@
 use std::{ffi::c_void, ptr};
 use vulkanalia::vk::{self, DeviceV1_0, DeviceV1_3, Handle};
 
-use crate::{ComputeManager, gpu::Gpu, instruction::VkOperation};
+use crate::gpu::{Gpu, GpuMemory};
 
 impl Gpu {
     fn create_pipeline(&self, shader_code: &[u8], local_size: [u32; 3]) -> vk::Pipeline {
@@ -90,140 +90,81 @@ impl Gpu {
         pipeline
     }
 
-    fn bind_compute_pipeline(
+    pub fn record_dispatch(
         &self,
         command_buffer: vk::CommandBuffer,
         spv: &'static [u8],
         local_size: [u32; 3],
+        work_size: [u32; 3],
+        push_constants: &[u8],
     ) {
         let pipeline = self.get_or_create_pipeline(spv, local_size);
-        unsafe {
-            self.device
-                .cmd_bind_pipeline(command_buffer, vk::PipelineBindPoint::COMPUTE, pipeline);
-        }
-    }
-
-    fn bind_push_constants(&self, command_buffer: vk::CommandBuffer, data: &[u8]) {
-        unsafe {
-            self.device.cmd_push_constants(
-                command_buffer,
-                self.pipeline_layout,
-                vk::ShaderStageFlags::COMPUTE,
-                0,
-                data,
-            );
-        }
-    }
-
-    fn dispatch(
-        &self,
-        command_buffer: vk::CommandBuffer,
-        local_size: [u32; 3],
-        work_size: [u32; 3],
-    ) {
         let dispatch_x = work_size[0].div_ceil(local_size[0]);
         let dispatch_y = work_size[1].div_ceil(local_size[1]);
         let dispatch_z = work_size[2].div_ceil(local_size[2]);
 
         unsafe {
             self.device
+                .cmd_bind_pipeline(command_buffer, vk::PipelineBindPoint::COMPUTE, pipeline);
+
+            if !push_constants.is_empty() {
+                self.device.cmd_push_constants(
+                    command_buffer,
+                    self.pipeline_layout,
+                    vk::ShaderStageFlags::COMPUTE,
+                    0,
+                    push_constants,
+                );
+            }
+
+            self.device
                 .cmd_dispatch(command_buffer, dispatch_x, dispatch_y, dispatch_z);
         }
     }
 
-    pub fn record_vk_operation(
-        &self,
-        command_buffer: vk::CommandBuffer,
-        op: VkOperation,
-        cm: &ComputeManager,
-    ) {
-        match op {
-            VkOperation::Compute {
-                spv,
-                local_size,
-                work_size,
-                mut push_constants,
-            } => {
-                self.bind_compute_pipeline(command_buffer, spv, local_size);
+    pub fn record_fill_zero_and_barrier(&self, command_buffer: vk::CommandBuffer, dst: &GpuMemory) {
+        unsafe {
+            self.device
+                .cmd_fill_buffer(command_buffer, dst.buffer, 0, dst.size, 0);
 
-                if !push_constants.is_empty() {
-                    push_constants.resolve_pointers(cm);
-                    self.bind_push_constants(command_buffer, push_constants.as_bytes());
-                }
+            let buffer_barrier = vk::BufferMemoryBarrier2 {
+                s_type: vk::StructureType::BUFFER_MEMORY_BARRIER_2,
+                next: ptr::null(),
+                src_stage_mask: vk::PipelineStageFlags2::ALL_TRANSFER,
+                src_access_mask: vk::AccessFlags2::TRANSFER_WRITE,
+                dst_stage_mask: vk::PipelineStageFlags2::COMPUTE_SHADER,
+                dst_access_mask: vk::AccessFlags2::SHADER_READ | vk::AccessFlags2::SHADER_WRITE,
+                src_queue_family_index: vk::QUEUE_FAMILY_IGNORED,
+                dst_queue_family_index: vk::QUEUE_FAMILY_IGNORED,
+                buffer: dst.buffer,
+                offset: 0,
+                size: dst.size,
+            };
+            let dep_info = vk::DependencyInfo {
+                s_type: vk::StructureType::DEPENDENCY_INFO,
+                next: ptr::null(),
+                dependency_flags: vk::DependencyFlags::empty(),
+                memory_barrier_count: 0,
+                memory_barriers: ptr::null(),
+                buffer_memory_barrier_count: 1,
+                buffer_memory_barriers: &buffer_barrier,
+                image_memory_barrier_count: 0,
+                image_memory_barriers: ptr::null(),
+            };
+            self.device.cmd_pipeline_barrier2(command_buffer, &dep_info);
+        }
+    }
 
-                self.dispatch(command_buffer, local_size, work_size);
-            }
-            VkOperation::ClearAndCompute {
-                clear_dst,
-                spv,
-                local_size,
-                work_size,
-                push_constants,
-            } => {
-                let dst_mem = cm.tensor_read(clear_dst).get_gpu_memory_or_panic();
+    pub fn record_copy(&self, command_buffer: vk::CommandBuffer, src: &GpuMemory, dst: &GpuMemory) {
+        let copy_region = vk::BufferCopy {
+            src_offset: 0,
+            dst_offset: 0,
+            size: src.size,
+        };
 
-                unsafe {
-                    self.device
-                        .cmd_fill_buffer(command_buffer, dst_mem.buffer, 0, dst_mem.size, 0);
-
-                    let buffer_barrier = vk::BufferMemoryBarrier2 {
-                        s_type: vk::StructureType::BUFFER_MEMORY_BARRIER_2,
-                        next: ptr::null(),
-                        src_stage_mask: vk::PipelineStageFlags2::ALL_TRANSFER,
-                        src_access_mask: vk::AccessFlags2::TRANSFER_WRITE,
-                        dst_stage_mask: vk::PipelineStageFlags2::COMPUTE_SHADER,
-                        dst_access_mask: vk::AccessFlags2::SHADER_READ
-                            | vk::AccessFlags2::SHADER_WRITE,
-                        src_queue_family_index: vk::QUEUE_FAMILY_IGNORED,
-                        dst_queue_family_index: vk::QUEUE_FAMILY_IGNORED,
-                        buffer: dst_mem.buffer,
-                        offset: 0,
-                        size: dst_mem.size,
-                    };
-                    let dep_info = vk::DependencyInfo {
-                        s_type: vk::StructureType::DEPENDENCY_INFO,
-                        next: ptr::null(),
-                        dependency_flags: vk::DependencyFlags::empty(),
-                        memory_barrier_count: 0,
-                        memory_barriers: ptr::null(),
-                        buffer_memory_barrier_count: 1,
-                        buffer_memory_barriers: &buffer_barrier,
-                        image_memory_barrier_count: 0,
-                        image_memory_barriers: ptr::null(),
-                    };
-                    self.device.cmd_pipeline_barrier2(command_buffer, &dep_info);
-                }
-
-                self.record_vk_operation(
-                    command_buffer,
-                    VkOperation::Compute {
-                        spv,
-                        local_size,
-                        work_size,
-                        push_constants,
-                    },
-                    cm,
-                );
-            }
-            VkOperation::Copy { src, dst } => {
-                let src_mem = cm.tensor_read(src).get_gpu_memory_or_panic();
-                let dst_mem = cm.tensor_read(dst).get_gpu_memory_or_panic();
-
-                let copy_region = vk::BufferCopy {
-                    src_offset: 0,
-                    dst_offset: 0,
-                    size: src_mem.size,
-                };
-
-                unsafe {
-                    self.device.cmd_copy_buffer(
-                        command_buffer,
-                        src_mem.buffer,
-                        dst_mem.buffer,
-                        &[copy_region],
-                    );
-                }
-            }
+        unsafe {
+            self.device
+                .cmd_copy_buffer(command_buffer, src.buffer, dst.buffer, &[copy_region]);
         }
     }
 }

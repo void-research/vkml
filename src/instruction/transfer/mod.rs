@@ -1,7 +1,4 @@
-use crate::{
-    ComputeManager, instruction::Dispatch, tensor::ComputeTarget, tensor_graph::TensorId,
-    utils::error::VKMLError,
-};
+use crate::tensor::{ComputeTarget, TensorId, TensorStore};
 
 #[derive(Debug)]
 pub struct TransferToDevice {
@@ -10,22 +7,9 @@ pub struct TransferToDevice {
 }
 
 impl TransferToDevice {
-    pub fn select_operation(
-        &self,
-        _inputs: &[TensorId],
-        _outputs: &[TensorId],
-        target: &ComputeTarget,
-        _cm: &ComputeManager,
-    ) -> Result<Option<Dispatch>, VKMLError> {
-        match target {
-            ComputeTarget::Cpu => Ok(Some(Dispatch::Cpu)),
-            ComputeTarget::Gpu(_) => Ok(None),
-        }
-    }
-
-    pub fn execute_cpu(&self, inputs: &[TensorId], outputs: &[TensorId], cm: &ComputeManager) {
+    pub fn execute_cpu(&self, inputs: &[TensorId], outputs: &[TensorId], tensors: &TensorStore) {
         let (src, dst) = (inputs[0], outputs[0]);
-        let data = cm.tensor_read(src).read();
-        cm.tensor_write(dst).write(&data);
+        let data = tensors.read(src).read();
+        tensors.write(dst).write(&data);
     }
 }

@@ -1,11 +1,14 @@
-mod cell;
 mod desc;
+mod store;
 
 use crate::gpu::{Gpu, GpuMemory};
-pub use cell::TensorCell;
 pub use desc::TensorDesc;
 use std::borrow::Cow;
 use std::sync::Arc;
+pub use store::TensorStore;
+
+// Unique identifier for a tensor
+pub type TensorId = usize;
 
 #[derive(Clone)]
 pub enum ComputeTarget {
@@ -83,10 +86,6 @@ impl Tensor {
             TensorStorage::Cpu(_) => ComputeTarget::Cpu,
             TensorStorage::Gpu(memory) => ComputeTarget::Gpu(Arc::clone(memory.gpu())),
         }
-    }
-
-    pub fn device(&self) -> ComputeTarget {
-        self.target()
     }
 
     pub fn device_name(&self) -> &str {

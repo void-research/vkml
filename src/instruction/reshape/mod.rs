@@ -1,11 +1,9 @@
+use vulkanalia::vk;
+
 use crate::VKMLError;
+use crate::gpu::Gpu;
+use crate::tensor::{TensorId, TensorStore};
 use crate::utils::math::product;
-use crate::{
-    ComputeManager,
-    instruction::{Dispatch, VkOperation},
-    tensor::ComputeTarget,
-    tensor_graph::TensorId,
-};
 
 #[derive(Debug)]
 pub struct Reshape {
@@ -16,28 +14,31 @@ pub struct Reshape {
 }
 
 impl Reshape {
-    pub fn select_operation(
+    pub fn record_gpu(
         &self,
         inputs: &[TensorId],
         outputs: &[TensorId],
-        target: &ComputeTarget,
-        _cm: &ComputeManager,
-    ) -> Result<Option<Dispatch>, VKMLError> {
+        gpu: &Gpu,
+        cb: vk::CommandBuffer,
+        tensors: &TensorStore,
+    ) -> Result<(), VKMLError> {
         let (src, dst) = (inputs[0], outputs[0]);
-        match target {
-            ComputeTarget::Cpu => Ok(Some(Dispatch::Cpu)),
-            ComputeTarget::Gpu(_) => Ok(Some(Dispatch::Gpu(VkOperation::Copy { src, dst }))),
-        }
+        gpu.record_copy(
+            cb,
+            tensors.read(src).get_gpu_memory_or_panic(),
+            tensors.read(dst).get_gpu_memory_or_panic(),
+        );
+        Ok(())
     }
 
-    pub fn execute_cpu(&self, inputs: &[TensorId], outputs: &[TensorId], cm: &ComputeManager) {
+    pub fn execute_cpu(&self, inputs: &[TensorId], outputs: &[TensorId], tensors: &TensorStore) {
         let (src, dst) = (inputs[0], outputs[0]);
         let mut new_dims = self.shape_values.clone();
 
         let allowzero_flag = self.allowzero.unwrap_or(0) != 0;
 
         if !allowzero_flag {
-            let src_desc = cm.tensor_read(src).desc().clone();
+            let src_desc = tensors.read(src).desc().clone();
             let src_dims = src_desc.dims();
             for (i, val) in new_dims.iter_mut().enumerate() {
                 if *val == 0 {
@@ -48,7 +49,7 @@ impl Reshape {
             panic!("Reshape: 'allowzero' set but shape contains both 0 and -1");
         }
 
-        let src_desc = cm.tensor_read(src).desc().clone();
+        let src_desc = tensors.read(src).desc().clone();
         let src_num = src_desc.num_elements();
         let neg1_count = new_dims.iter().filter(|&&d| d == -1).count();
         if neg1_count > 1 {
@@ -82,15 +83,15 @@ impl Reshape {
         }
 
         {
-            let dst_t = cm.tensor_write(dst);
+            let dst_t = tensors.write(dst);
             dst_t
                 .desc_mut()
                 .reshape(new_dims)
                 .expect("Invalid reshape at runtime");
         }
 
-        let src_tensor = cm.tensor_read(src);
-        let dst_tensor = cm.tensor_write(dst);
+        let src_tensor = tensors.read(src);
+        let dst_tensor = tensors.write(dst);
 
         dst_tensor.write(&src_tensor.read());
     }

@@ -1,29 +1,21 @@
-use crate::compute::cpu_compute::CPUCompute;
-use crate::compute::optimisations::Optimisations;
 use crate::compute::print_tensorgraph_stats;
 use crate::gpu::pool::GpuPool;
 use crate::instruction::{Instruction, Op, TransferToDevice};
 use crate::onnx_parser::parse_onnx_model;
 use crate::scheduler::{ExecutionPlan, create_execution_plan, execute_plan};
-use crate::tensor::TensorCell;
-use crate::tensor::{ComputeTarget, Tensor, TensorDesc};
-use crate::tensor_graph::{DependencyGraph, OperationId, TensorGraph, TensorId};
-use crate::utils::error::VKMLError;
-use crate::weight_initialiser::Initialiser;
-use onnx_extractor::Model;
+use crate::tensor::{ComputeTarget, Tensor, TensorDesc, TensorId, TensorStore};
+use crate::tensor_graph::{OperationId, TensorGraph};
+use crate::utils::{MemoryTracker, Optimisations, error::VKMLError};
+use onnx_extractor::{Model, TensorData};
 use zero_pool::global_pool;
 
 pub struct ComputeManager {
-    pub tensors: Vec<TensorCell>,
-
+    pub tensors: TensorStore,
     pub tensor_graph: TensorGraph,
 
     gpus: GpuPool,
-    cpu: CPUCompute,
-
-    cached_plan: Option<ExecutionPlan>,
-    cached_dependency_graph: Option<DependencyGraph>,
-
+    cpu_memory: MemoryTracker,
+    plan: ExecutionPlan,
     optimisations: Optimisations,
 }
 
@@ -49,44 +41,27 @@ impl ComputeManager {
             ))
         })?;
 
-        let (tensor_graph, tensor_bytes) = parse_onnx_model(onnx_model, batch_size as i64)?;
+        let (tensor_graph, initialisers) = parse_onnx_model(onnx_model, batch_size as i64)?;
+        let gpus = GpuPool::new(explicit_gpus)?;
+        let cpu_memory = init_cpu_memory_tracker(cpu_memory_limit_bytes);
 
-        Self::new_from_tensor_graph(
-            tensor_graph,
-            tensor_bytes,
-            GpuPool::new(explicit_gpus)?,
-            cpu_memory_limit_bytes,
-            optimisations,
-        )
+        Self::new_from_tensor_graph(tensor_graph, initialisers, gpus, cpu_memory, optimisations)
     }
 
     fn new_from_tensor_graph(
-        tensor_graph: TensorGraph,
-        initialisers: Vec<Initialiser>,
+        mut tensor_graph: TensorGraph,
+        initialisers: Vec<Option<TensorData>>,
         gpus: GpuPool,
-        cpu_memory_limit_bytes: Option<u64>,
+        cpu_memory: MemoryTracker,
         optimisations: Optimisations,
     ) -> Result<Self, VKMLError> {
-        let cpu = CPUCompute::new(cpu_memory_limit_bytes);
-
-        let mut manager = Self {
-            gpus,
-            cpu,
-            tensors: Vec::new(),
-            tensor_graph,
-            cached_plan: None,
-            cached_dependency_graph: None,
-            optimisations,
-        };
-
-        let total_memory = manager.tensor_graph.memory_requirements as u64;
-        let total_available: u64 = manager
-            .gpus
+        let total_memory = tensor_graph.memory_requirements as u64;
+        let total_available: u64 = gpus
             .gpus()
             .iter()
             .map(|gpu| gpu.memory_available())
             .sum::<u64>()
-            + manager.cpu.memory_tracking.get_available();
+            + cpu_memory.get_available();
 
         if total_memory > total_available {
             return Err(VKMLError::ComputeManager(format!(
@@ -95,332 +70,24 @@ impl ComputeManager {
             )));
         }
 
-        manager.allocate_tensor_graph(initialisers)?;
-        Ok(manager)
-    }
+        let (tensor_locations, op_devices) =
+            place_tensor_graph(&mut tensor_graph, &gpus, &cpu_memory)?;
+        let tensors = allocate_tensors(
+            &tensor_graph.tensor_descs,
+            tensor_locations,
+            initialisers,
+            &cpu_memory,
+        )?;
+        let plan = create_execution_plan(&tensor_graph, &op_devices, &tensors, &optimisations)?;
 
-    // TODO: This needs so much clean up
-    // This is essentially a graph partitioning problem.
-    // This current approach is a greedy approach that may not fit best for most models,
-    // but it is quick to compute, and good enough in most cases.
-    // An example of where it doesn't work is for example feeding the algorithm two isolated graphs,
-    // while allocating them fully on seperate GPUs would be best, this will allocate half each
-    // on each gpu.
-    // Requirements for this function as currently designed.
-    // There's mostly two stages of optimisation for the flattened tensor graph
-    // The execution plan which plans parrallel compute
-    // and this tensor allocation stratagy.
-    // They might become more intertwined in the future, but currently
-    // any planned optimisations can be designed seperately between the two.
-    //
-    // 1. Allocate tensors in execution order
-    // 2. All tensors required for an instruction are on the same device
-    // 3. Continue until device is full: The algorithm assigns operations to the current device until it encounters one that won't fit (based on memory tensor memory tracking)
-    // 4. When full, allocate transfers on the next device: When a device fills up, the algorithm: Identifies all tensors from the current device that will be needed by future operations. Creates storage tensors for these on the next device. Allocates memory for these transfers before moving any regular operations to the next device
-    // 5. Modify the graph as required: The algorithm creates explicit transfer operations in the graph and updates all future operations to use the transferred tensor versions instead of the originals.
-    // 6. Continue on next device: After handling transfers, the algorithm moves to the next device and continues the same process - allocating all tensors for each instruction on that device.
-    //
-    // InputBuffers are not treated any differently, as there are possibilities of there being one in the middle
-    // of a graph, and that resulting in it's best placement being not the first device.
-    //
-    // Future ideas:
-    //      - Graph models that have split paths of multiple layers would likely benefit from being executed on seperate gpus?
-    //      - Graphs with very large layers might benefit from backpropogation being split between devices?
-    fn allocate_tensor_graph(&mut self, initialisers: Vec<Initialiser>) -> Result<(), VKMLError> {
-        let dep_graph = self.tensor_graph.dependency_graph();
-        let flattened_ops = &dep_graph.topological_order;
-
-        // Track planned tensor locations: tensor_id -> DeviceLocation
-        let mut tensor_locations: Vec<Option<ComputeTarget>> =
-            vec![None; self.tensor_graph.tensor_descs.len()];
-
-        // Maintain a list of tensor remappings per tensor: tensor_id -> [(device, new_id)]
-        let mut tensor_remappings: Vec<Vec<(ComputeTarget, usize)>> =
-            vec![Vec::new(); self.tensor_graph.tensor_descs.len()];
-
-        // Store remappings needed for operations: indexed by op_id
-        let mut operation_remappings: Vec<Option<(Vec<TensorId>, Vec<TensorId>)>> =
-            vec![None; self.tensor_graph.operations.len()];
-
-        // Track chosen device for operations: indexed by op_id
-        let mut original_op_devices: Vec<ComputeTarget> =
-            vec![ComputeTarget::Cpu; self.tensor_graph.operations.len()];
-
-        // New tensors created for transfers or device-local outputs
-        let mut new_tensors: Vec<(TensorDesc, ComputeTarget)> = Vec::new();
-
-        // Transfer operations to insert: (insert_before_op, transfer_instr)
-        let mut transfer_operations: Vec<(OperationId, Instruction)> = Vec::new();
-
-        // Track available memory per device (GPUs then CPU)
-        let mut available_memory: Vec<(ComputeTarget, u64)> = self
-            .gpus
-            .gpus()
-            .iter()
-            .map(|g| (ComputeTarget::Gpu(g.clone()), g.memory_available()))
-            .collect();
-        available_memory.push((ComputeTarget::Cpu, self.cpu.memory_tracking.get_available()));
-
-        let tensor_size = |tid: usize| self.tensor_graph.tensor_descs[tid].size_in_bytes() as u64;
-
-        for &op_id in flattened_ops {
-            let instruction = &self.tensor_graph.operations[op_id];
-            let input_tensors = &instruction.inputs;
-            let output_tensors = &instruction.outputs;
-
-            let mut dev_idx_opt = None;
-            for (idx, (cand_device, available)) in available_memory.iter().enumerate() {
-                if instruction.select_operation(cand_device, self)?.is_none() {
-                    continue;
-                }
-
-                let mut needed = 0u64;
-                for &tid in input_tensors.iter().chain(output_tensors.iter()) {
-                    match &tensor_locations[tid] {
-                        None => needed = needed.saturating_add(tensor_size(tid)),
-                        Some(loc)
-                            if loc != cand_device
-                                && !tensor_remappings[tid]
-                                    .iter()
-                                    .any(|(d, _)| d == cand_device) =>
-                        {
-                            needed = needed.saturating_add(tensor_size(tid));
-                        }
-                        _ => {}
-                    }
-                }
-                if needed <= *available {
-                    dev_idx_opt = Some(idx);
-                    break;
-                }
-            }
-
-            let dev_idx = dev_idx_opt.ok_or_else(|| {
-                VKMLError::ComputeManager(format!(
-                    "Operation {:?} ({:?}) cannot fit on any device or is unsupported",
-                    op_id, instruction
-                ))
-            })?;
-
-            let current_device = available_memory[dev_idx].0.clone();
-            original_op_devices[op_id] = current_device.clone();
-
-            // Prepare new input/output lists for remapping
-            let mut remapping_needed = false;
-            let mut process_tensors = |tensors: &[TensorId], is_input: bool| -> Vec<TensorId> {
-                let mut result = Vec::with_capacity(tensors.len());
-                for &tid in tensors {
-                    match &tensor_locations[tid] {
-                        None => {
-                            // Allocate original tensor on this device
-                            tensor_locations[tid] = Some(current_device.clone());
-                            available_memory[dev_idx].1 =
-                                available_memory[dev_idx].1.saturating_sub(tensor_size(tid));
-                            result.push(tid);
-                        }
-                        Some(loc) if loc != &current_device => {
-                            if let Some(&(_, mapped_id)) = tensor_remappings[tid]
-                                .iter()
-                                .find(|(dev, _)| dev == &current_device)
-                            {
-                                result.push(mapped_id);
-                                remapping_needed = true;
-                            } else {
-                                let new_tensor_id =
-                                    self.tensor_graph.tensor_descs.len() + new_tensors.len();
-                                let original_desc = &self.tensor_graph.tensor_descs[tid];
-                                let sz = original_desc.size_in_bytes() as u64;
-
-                                available_memory[dev_idx].1 =
-                                    available_memory[dev_idx].1.saturating_sub(sz);
-                                new_tensors.push((original_desc.clone(), current_device.clone()));
-
-                                if is_input {
-                                    let src_device = tensor_locations[tid].clone().unwrap();
-                                    let transfer_instr = Instruction {
-                                        inputs: vec![tid],
-                                        outputs: vec![new_tensor_id],
-                                        op: Op::TransferToDevice(TransferToDevice {
-                                            source_device: src_device,
-                                            target_device: current_device.clone(),
-                                        }),
-                                    };
-                                    transfer_operations.push((op_id, transfer_instr));
-                                }
-
-                                tensor_remappings[tid]
-                                    .push((current_device.clone(), new_tensor_id));
-                                result.push(new_tensor_id);
-                                remapping_needed = true;
-                            }
-                        }
-                        _ => result.push(tid), // Already on this device
-                    }
-                }
-                result
-            };
-
-            let new_inputs = process_tensors(input_tensors, true);
-            let new_outputs = process_tensors(output_tensors, false);
-
-            if remapping_needed {
-                operation_remappings[op_id] = Some((new_inputs, new_outputs));
-            }
-        }
-
-        // 1. Create all new tensor descriptors for transfers (allocation happens later)
-        // Note: We don't update memory_requirements here because transfer tensors are
-        // implementation overhead from device placement, not part of the original model.
-        // The model's memory_requirements reflects the original model size.
-        for (tensor_desc, device_location) in new_tensors {
-            self.tensor_graph.tensor_descs.push(tensor_desc);
-            tensor_locations.push(Some(device_location));
-        }
-
-        // If any original model output tensors were remapped to device-local copies during planning,
-        // update the tensor_graph.output_tensor_ids to point to the remapped tensor IDs so callers
-        // (forward) read the final produced tensors. We use the last remap for each tensor if present.
-        for out_id in self.tensor_graph.output_tensor_ids.iter_mut() {
-            if *out_id < tensor_remappings.len()
-                && let Some((_, new_id)) = tensor_remappings[*out_id].last()
-            {
-                *out_id = *new_id;
-            }
-        }
-
-        // 2. Rebuild operations list by interleaving transfer ops before their target op
-        //    and applying remaps immediately
-        let original_ops = std::mem::take(&mut self.tensor_graph.operations);
-
-        // Prepare a per-op list of transfers
-        let mut transfers_for_op: Vec<Vec<Instruction>> =
-            (0..original_ops.len()).map(|_| Vec::new()).collect();
-
-        // Sort transfers to preserve deterministic order
-        transfer_operations.sort_by_key(|(op_idx, _)| *op_idx);
-        for (op_idx, transfer_instr) in transfer_operations.drain(..) {
-            transfers_for_op[op_idx].push(transfer_instr);
-        }
-
-        let mut new_ops = Vec::with_capacity(
-            original_ops.len() + transfers_for_op.iter().map(|v| v.len()).sum::<usize>(),
-        );
-        let mut new_op_devices = Vec::with_capacity(new_ops.capacity());
-
-        for (i, mut orig_op) in original_ops.into_iter().enumerate() {
-            // Insert any transfers scheduled before this op
-            for transfer_instr in transfers_for_op[i].drain(..) {
-                new_op_devices.push(ComputeTarget::Cpu);
-                new_ops.push(transfer_instr);
-            }
-
-            // Apply remap to the original op if needed
-            if let Some((new_inputs, new_outputs)) = operation_remappings[i].take() {
-                orig_op.inputs = new_inputs;
-                orig_op.outputs = new_outputs;
-            }
-
-            new_op_devices.push(original_op_devices[i].clone());
-            new_ops.push(orig_op);
-        }
-
-        // Replace graph ops with rebuilt lists
-        self.tensor_graph.operations = new_ops;
-        self.tensor_graph.operation_to_device = new_op_devices;
-
-        // Now actually allocate the tensors.
-        self.allocate_tensors(tensor_locations, initialisers)?;
-
-        // Cache the dependency graph and pre-compile the execution plan
-        let new_dep_graph = self.tensor_graph.dependency_graph();
-        self.cached_dependency_graph = Some(new_dep_graph);
-        let plan = create_execution_plan(self)?;
-        self.cached_plan = Some(plan);
-
-        Ok(())
-    }
-
-    fn allocate_tensors(
-        &mut self,
-        tensor_locations: Vec<Option<ComputeTarget>>,
-        initialisers: Vec<Initialiser>,
-    ) -> Result<(), VKMLError> {
-        let mut initialisers = initialisers.into_iter();
-
-        let mut tasks: Vec<SingleAllocParams<'_>> = self
-            .tensor_graph
-            .tensor_descs
-            .iter()
-            .zip(tensor_locations)
-            .map(|(desc, loc)| SingleAllocParams {
-                desc,
-                target: loc.unwrap_or(ComputeTarget::Cpu),
-                initialiser: initialisers.next(),
-                manager: self,
-                output: None,
-            })
-            .collect();
-
-        global_pool().run_mut(single_allocate_task, &mut tasks);
-
-        self.tensors = tasks
-            .into_iter()
-            .map(|t| t.output.unwrap())
-            .collect::<Result<_, _>>()?;
-
-        Ok(())
-    }
-
-    pub fn allocate_tensor(
-        &self,
-        desc: &TensorDesc,
-        target_device: &ComputeTarget,
-        initialiser: Initialiser,
-    ) -> Result<Tensor, VKMLError> {
-        let expected_size = desc.size_in_bytes();
-
-        match target_device {
-            ComputeTarget::Cpu => {
-                self.cpu.memory_tracking.allocate(expected_size as u64);
-
-                let buffer = match initialiser {
-                    Initialiser::None => vec![0u8; expected_size].into(),
-                    init => init.into_cpu_buffer(),
-                };
-
-                if buffer.len() != expected_size {
-                    return Err(VKMLError::ComputeManager(format!(
-                        "Initialiser size mismatch: expected {} got {}",
-                        expected_size,
-                        buffer.len()
-                    )));
-                }
-
-                Ok(Tensor::new_cpu(desc.clone(), buffer))
-            }
-            ComputeTarget::Gpu(gpu) => match initialiser {
-                Initialiser::None => {
-                    let gpu_mem = gpu.allocate_uninitialised(expected_size)?;
-
-                    Ok(Tensor::new_gpu(desc.clone(), gpu_mem))
-                }
-                _ => {
-                    let slice = initialiser.as_slice();
-
-                    if slice.len() != expected_size {
-                        return Err(VKMLError::ComputeManager(format!(
-                            "Initialiser size mismatch: expected {} got {}",
-                            expected_size,
-                            slice.len()
-                        )));
-                    }
-
-                    let gpu_mem = gpu.allocate(slice)?;
-
-                    Ok(Tensor::new_gpu(desc.clone(), gpu_mem))
-                }
-            },
-        }
+        Ok(Self {
+            tensors,
+            tensor_graph,
+            gpus,
+            cpu_memory,
+            plan,
+            optimisations,
+        })
     }
 
     pub fn forward(&mut self, batches: Vec<Tensor>) -> Result<Box<[TensorId]>, VKMLError> {
@@ -452,7 +119,7 @@ impl ComputeManager {
 
         if batches.len() == 1 {
             // single tensor to load, can do on main thread
-            let dest = self.tensor_write(input_tensor_ids[0]);
+            let dest = self.tensors.write(input_tensor_ids[0]);
 
             let bytes = batches[0].read();
             dest.write(bytes.as_ref());
@@ -462,7 +129,7 @@ impl ComputeManager {
                 .iter()
                 .zip(batches)
                 .map(|(&tensor_id, batch)| BatchLoadParams {
-                    dest: self.tensor_write(tensor_id),
+                    dest: self.tensors.write(tensor_id),
                     batch,
                 })
                 .collect();
@@ -476,23 +143,11 @@ impl ComputeManager {
     }
 
     pub fn execute(&mut self) -> Result<(), VKMLError> {
-        if self.cached_plan.is_none() {
-            let plan = create_execution_plan(self)?;
-            self.cached_plan = Some(plan);
-        }
-        let plan = self.cached_plan.as_ref().unwrap();
-
-        execute_plan(self, plan)
+        execute_plan(&self.tensor_graph.operations, &self.tensors, &self.plan)
     }
 
-    pub(crate) fn tensor_desc(&self, id: TensorId) -> &TensorDesc {
-        &self.tensor_graph.tensor_descs[id]
-    }
-
-    pub(crate) fn dependency_graph(&self) -> &DependencyGraph {
-        self.cached_dependency_graph
-            .as_ref()
-            .expect("Dependency graph missing")
+    pub(crate) fn execution_plan(&self) -> &ExecutionPlan {
+        &self.plan
     }
 
     pub fn format_memory_mb(&self, bytes: u64) -> String {
@@ -504,8 +159,8 @@ impl ComputeManager {
 
         result.push((
             "CPU".to_string(),
-            self.format_memory_mb(self.cpu.memory_tracking.get_current()),
-            self.format_memory_mb(self.cpu.memory_tracking.get_available()),
+            self.format_memory_mb(self.cpu_memory.get_current()),
+            self.format_memory_mb(self.cpu_memory.get_available()),
         ));
 
         for (i, gpu) in self.gpus.gpus().iter().enumerate() {
@@ -532,7 +187,7 @@ impl ComputeManager {
     }
 
     pub fn tensor_read(&self, tensor_id: usize) -> &Tensor {
-        unsafe { self.tensors[tensor_id].as_ref() }
+        self.tensors.read(tensor_id)
     }
 
     /// helper that mirrors the old forward() behavior, materialise a list of tensor IDs as CPU-backed tensors
@@ -549,30 +204,337 @@ impl ComputeManager {
 
         copy_params.into_iter().map(|p| p.output.unwrap()).collect()
     }
+}
 
-    // safety: uses UnsafeCell; scheduler guarantees exclusive mutable access
-    #[allow(clippy::mut_from_ref)]
-    pub(crate) fn tensor_write(&self, tensor_id: usize) -> &mut Tensor {
-        unsafe { self.tensors[tensor_id].as_mut() }
+fn init_cpu_memory_tracker(limit_bytes: Option<u64>) -> MemoryTracker {
+    let limit = limit_bytes.unwrap_or_else(|| {
+        sys_info::mem_info()
+            .map(|info| info.avail * 1024)
+            .unwrap_or(0)
+    });
+    MemoryTracker::new(limit)
+}
+
+// TODO: Needs cleanup — this is essentially a graph partitioning problem.
+//
+// The current greedy approach is quick to compute and good enough in most cases,
+// though suboptimal for some graphs (e.g. two isolated subgraphs could be placed
+// whole on separate GPUs, whereas this splits them once the first GPU fills up).
+//
+// There are two separate planning stages for the flattened tensor graph:
+//   1. This tensor/op device placement strategy.
+//   2. The execution plan, which schedules parallel compute.
+// They may become more intertwined later, but currently optimisations can be
+// designed independently in each stage.
+//
+// Invariants / algorithm:
+// 1. Place tensors in topological execution order.
+// 2. All tensors required for an instruction live on the same device.
+// 3. Assign operations to the first supporting device with enough tracked memory.
+// 4. When an op lands on a different device than one of its inputs, allocate a
+//    device-local copy and insert an explicit TransferToDevice op before it.
+// 5. Remap subsequent operations (and graph outputs) to the transferred tensor IDs.
+//
+// Input tensors are not treated specially — an input can be consumed mid-graph,
+// where its best placement may not be the first device.
+//
+// Future ideas:
+// - Graphs with parallel multi-layer branches may benefit from placing branches on separate GPUs.
+// - Very large layers may benefit from splitting backpropagation across devices.
+fn place_tensor_graph(
+    tensor_graph: &mut TensorGraph,
+    gpus: &GpuPool,
+    cpu_memory: &MemoryTracker,
+) -> Result<(Vec<Option<ComputeTarget>>, Vec<ComputeTarget>), VKMLError> {
+    let dep_graph = tensor_graph.dependency_graph();
+    let flattened_ops = &dep_graph.topological_order;
+
+    let mut tensor_locations: Vec<Option<ComputeTarget>> =
+        vec![None; tensor_graph.tensor_descs.len()];
+    let mut tensor_remappings: Vec<Vec<(ComputeTarget, usize)>> =
+        vec![Vec::new(); tensor_graph.tensor_descs.len()];
+    let mut operation_remappings: Vec<Option<(Vec<TensorId>, Vec<TensorId>)>> =
+        vec![None; tensor_graph.operations.len()];
+    let mut original_op_devices: Vec<ComputeTarget> =
+        vec![ComputeTarget::Cpu; tensor_graph.operations.len()];
+
+    let mut new_tensors: Vec<(TensorDesc, ComputeTarget)> = Vec::new();
+    let mut transfer_operations: Vec<(OperationId, Instruction)> = Vec::new();
+
+    let mut available_memory: Vec<(ComputeTarget, u64)> = gpus
+        .gpus()
+        .iter()
+        .map(|g| (ComputeTarget::Gpu(g.clone()), g.memory_available()))
+        .collect();
+    available_memory.push((ComputeTarget::Cpu, cpu_memory.get_available()));
+
+    let tensor_size = |tid: usize| tensor_graph.tensor_descs[tid].size_in_bytes() as u64;
+
+    for &op_id in flattened_ops {
+        let instruction = &tensor_graph.operations[op_id];
+        let input_tensors = &instruction.inputs;
+        let output_tensors = &instruction.outputs;
+
+        let mut dev_idx_opt = None;
+        for (idx, (cand_device, available)) in available_memory.iter().enumerate() {
+            if !instruction.supports(cand_device, &tensor_graph.tensor_descs)? {
+                continue;
+            }
+
+            let mut needed = 0u64;
+            for &tid in input_tensors.iter().chain(output_tensors.iter()) {
+                match &tensor_locations[tid] {
+                    None => needed = needed.saturating_add(tensor_size(tid)),
+                    Some(loc)
+                        if loc != cand_device
+                            && !tensor_remappings[tid].iter().any(|(d, _)| d == cand_device) =>
+                    {
+                        needed = needed.saturating_add(tensor_size(tid));
+                    }
+                    _ => {}
+                }
+            }
+            if needed <= *available {
+                dev_idx_opt = Some(idx);
+                break;
+            }
+        }
+
+        let dev_idx = dev_idx_opt.ok_or_else(|| {
+            VKMLError::ComputeManager(format!(
+                "Operation {:?} ({:?}) cannot fit on any device or is unsupported",
+                op_id, instruction
+            ))
+        })?;
+
+        let current_device = available_memory[dev_idx].0.clone();
+        original_op_devices[op_id] = current_device.clone();
+
+        let mut remapping_needed = false;
+        let mut process_tensors = |tensors: &[TensorId], is_input: bool| -> Vec<TensorId> {
+            let mut result = Vec::with_capacity(tensors.len());
+            for &tid in tensors {
+                match &tensor_locations[tid] {
+                    None => {
+                        tensor_locations[tid] = Some(current_device.clone());
+                        available_memory[dev_idx].1 =
+                            available_memory[dev_idx].1.saturating_sub(tensor_size(tid));
+                        result.push(tid);
+                    }
+                    Some(loc) if loc != &current_device => {
+                        if let Some(&(_, mapped_id)) = tensor_remappings[tid]
+                            .iter()
+                            .find(|(dev, _)| dev == &current_device)
+                        {
+                            result.push(mapped_id);
+                            remapping_needed = true;
+                        } else {
+                            let new_tensor_id = tensor_graph.tensor_descs.len() + new_tensors.len();
+                            let original_desc = &tensor_graph.tensor_descs[tid];
+                            let sz = original_desc.size_in_bytes() as u64;
+
+                            available_memory[dev_idx].1 =
+                                available_memory[dev_idx].1.saturating_sub(sz);
+                            new_tensors.push((original_desc.clone(), current_device.clone()));
+
+                            if is_input {
+                                let src_device = tensor_locations[tid].clone().unwrap();
+                                let transfer_instr = Instruction {
+                                    inputs: vec![tid],
+                                    outputs: vec![new_tensor_id],
+                                    op: Op::TransferToDevice(TransferToDevice {
+                                        source_device: src_device,
+                                        target_device: current_device.clone(),
+                                    }),
+                                };
+                                transfer_operations.push((op_id, transfer_instr));
+                            }
+
+                            tensor_remappings[tid].push((current_device.clone(), new_tensor_id));
+                            result.push(new_tensor_id);
+                            remapping_needed = true;
+                        }
+                    }
+                    _ => result.push(tid),
+                }
+            }
+            result
+        };
+
+        let new_inputs = process_tensors(input_tensors, true);
+        let new_outputs = process_tensors(output_tensors, false);
+
+        if remapping_needed {
+            operation_remappings[op_id] = Some((new_inputs, new_outputs));
+        }
+    }
+
+    for (tensor_desc, device_location) in new_tensors {
+        tensor_graph.tensor_descs.push(tensor_desc);
+        tensor_locations.push(Some(device_location));
+    }
+
+    for out_id in tensor_graph.output_tensor_ids.iter_mut() {
+        if *out_id < tensor_remappings.len()
+            && let Some((_, new_id)) = tensor_remappings[*out_id].last()
+        {
+            *out_id = *new_id;
+        }
+    }
+
+    let original_ops = std::mem::take(&mut tensor_graph.operations);
+    let mut transfers_for_op: Vec<Vec<Instruction>> =
+        (0..original_ops.len()).map(|_| Vec::new()).collect();
+
+    transfer_operations.sort_by_key(|(op_idx, _)| *op_idx);
+    for (op_idx, transfer_instr) in transfer_operations.drain(..) {
+        transfers_for_op[op_idx].push(transfer_instr);
+    }
+
+    let mut new_ops = Vec::with_capacity(
+        original_ops.len() + transfers_for_op.iter().map(|v| v.len()).sum::<usize>(),
+    );
+    let mut new_op_devices = Vec::with_capacity(new_ops.capacity());
+
+    for (i, mut orig_op) in original_ops.into_iter().enumerate() {
+        for transfer_instr in transfers_for_op[i].drain(..) {
+            new_op_devices.push(ComputeTarget::Cpu);
+            new_ops.push(transfer_instr);
+        }
+
+        if let Some((new_inputs, new_outputs)) = operation_remappings[i].take() {
+            orig_op.inputs = new_inputs;
+            orig_op.outputs = new_outputs;
+        }
+
+        new_op_devices.push(original_op_devices[i].clone());
+        new_ops.push(orig_op);
+    }
+
+    tensor_graph.operations = new_ops;
+    Ok((tensor_locations, new_op_devices))
+}
+
+fn allocate_tensors(
+    descs: &[TensorDesc],
+    tensor_locations: Vec<Option<ComputeTarget>>,
+    initialisers: Vec<Option<TensorData>>,
+    cpu_memory: &MemoryTracker,
+) -> Result<TensorStore, VKMLError> {
+    let mut initialisers = initialisers.into_iter();
+
+    let mut tasks: Vec<SingleAllocParams<'_>> = descs
+        .iter()
+        .zip(tensor_locations)
+        .map(|(desc, loc)| SingleAllocParams {
+            desc,
+            target: loc.unwrap_or(ComputeTarget::Cpu),
+            initialiser: initialisers.next().flatten(),
+            cpu_memory,
+            output: None,
+        })
+        .collect();
+
+    global_pool().run_mut(single_allocate_task, &mut tasks);
+
+    let tensors = tasks
+        .into_iter()
+        .map(|t| t.output.unwrap())
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(TensorStore::from_vec(tensors))
+}
+
+fn allocate_tensor(
+    cpu_memory: &MemoryTracker,
+    desc: &TensorDesc,
+    target_device: &ComputeTarget,
+    initialiser: Option<TensorData>,
+) -> Result<Tensor, VKMLError> {
+    let expected_size = desc.size_in_bytes();
+
+    match target_device {
+        ComputeTarget::Cpu => {
+            cpu_memory.allocate(expected_size as u64);
+
+            let buffer = match initialiser {
+                None => vec![0u8; expected_size].into(),
+                Some(data) => tensor_data_into_cpu_buffer(data),
+            };
+
+            if buffer.len() != expected_size {
+                return Err(VKMLError::ComputeManager(format!(
+                    "Initialiser size mismatch: expected {} got {}",
+                    expected_size,
+                    buffer.len()
+                )));
+            }
+
+            Ok(Tensor::new_cpu(desc.clone(), buffer))
+        }
+        ComputeTarget::Gpu(gpu) => match initialiser {
+            None => {
+                let gpu_mem = gpu.allocate_uninitialised(expected_size)?;
+                Ok(Tensor::new_gpu(desc.clone(), gpu_mem))
+            }
+            Some(data) => {
+                let slice = tensor_data_as_slice(&data)?;
+
+                if slice.len() != expected_size {
+                    return Err(VKMLError::ComputeManager(format!(
+                        "Initialiser size mismatch: expected {} got {}",
+                        expected_size,
+                        slice.len()
+                    )));
+                }
+
+                let gpu_mem = gpu.allocate(slice)?;
+                Ok(Tensor::new_gpu(desc.clone(), gpu_mem))
+            }
+        },
+    }
+}
+
+fn tensor_data_as_slice(data: &TensorData) -> Result<&[u8], VKMLError> {
+    match data {
+        TensorData::Raw(bytes) => Ok(bytes.as_ref()),
+        TensorData::F32(v) => Ok(bytemuck::cast_slice(v)),
+        TensorData::F64(v) => Ok(bytemuck::cast_slice(v)),
+        TensorData::I32(v) => Ok(bytemuck::cast_slice(v)),
+        TensorData::I64(v) => Ok(bytemuck::cast_slice(v)),
+        TensorData::U64(v) => Ok(bytemuck::cast_slice(v)),
+        TensorData::Strings(_) => Err(VKMLError::ComputeManager(
+            "String tensor initialisers are not supported on GPU".into(),
+        )),
+    }
+}
+
+fn tensor_data_into_cpu_buffer(data: TensorData) -> Box<[u8]> {
+    match data {
+        TensorData::Raw(bytes) => bytes.as_ref().into(),
+        TensorData::Strings(parts) => parts.iter().flatten().copied().collect(),
+        TensorData::F32(v) => bytemuck::cast_slice(&v).into(),
+        TensorData::F64(v) => bytemuck::cast_slice(&v).into(),
+        TensorData::I32(v) => bytemuck::cast_slice(&v).into(),
+        TensorData::I64(v) => bytemuck::cast_slice(&v).into(),
+        TensorData::U64(v) => bytemuck::cast_slice(&v).into(),
     }
 }
 
 struct SingleAllocParams<'a> {
     desc: &'a TensorDesc,
     target: ComputeTarget,
-    initialiser: Option<Initialiser>,
-    manager: &'a ComputeManager,
-    output: Option<Result<TensorCell, VKMLError>>,
+    initialiser: Option<TensorData>,
+    cpu_memory: &'a MemoryTracker,
+    output: Option<Result<Tensor, VKMLError>>,
 }
 
 fn single_allocate_task(params: &mut SingleAllocParams<'_>) {
-    let initialiser = params.initialiser.take().unwrap_or(Initialiser::None);
-    params.output = Some(
-        params
-            .manager
-            .allocate_tensor(params.desc, &params.target, initialiser)
-            .map(TensorCell::new),
-    );
+    params.output = Some(allocate_tensor(
+        params.cpu_memory,
+        params.desc,
+        &params.target,
+        params.initialiser.take(),
+    ));
 }
 
 struct BatchLoadParams<'a> {

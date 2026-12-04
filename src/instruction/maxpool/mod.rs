@@ -1,15 +1,15 @@
 mod f32_f32_cpu;
 
-use crate::ComputeManager;
 use crate::VKMLError;
+use crate::gpu::Gpu;
 use crate::gpu::shader::{Shader, shader};
 use crate::utils::{OnnxAutoPad, calc_begin_and_end_pads};
 use crate::{
-    instruction::{Dispatch, PushConstants, VkOperation, maxpool::f32_f32_cpu::f32_f32_cpu},
-    tensor::{ComputeTarget, TensorDesc},
-    tensor_graph::TensorId,
+    instruction::{PushConstants, maxpool::f32_f32_cpu::f32_f32_cpu},
+    tensor::{ComputeTarget, TensorDesc, TensorId, TensorStore},
 };
 use onnx_extractor::DataType;
+use vulkanalia::vk;
 
 pub static MAXPOOL_1D_SHADER: Shader = shader!("maxpool_1d");
 pub static MAXPOOL_2D_SHADER: Shader = shader!("maxpool_2d");
@@ -33,21 +33,21 @@ impl MaxPool {
             &self.kernel_shape,
             &self.strides,
             &self.dilations,
-            src_desc,
+            src_desc.dims(),
         );
         pb
     }
 
-    pub fn select_operation(
+    pub fn supports(
         &self,
         inputs: &[TensorId],
         outputs: &[TensorId],
         target: &ComputeTarget,
-        cm: &ComputeManager,
-    ) -> Result<Option<Dispatch>, VKMLError> {
+        descs: &[TensorDesc],
+    ) -> Result<bool, VKMLError> {
         let (src, dst) = (inputs[0], outputs[0]);
-        let src_desc = cm.tensor_desc(src);
-        let dst_desc = cm.tensor_desc(dst);
+        let src_desc = &descs[src];
+        let dst_desc = &descs[dst];
         let spatial_rank = src_desc.ndim().saturating_sub(2);
         if !(1..=3).contains(&spatial_rank) {
             return Err(VKMLError::Instruction(format!(
@@ -56,150 +56,149 @@ impl MaxPool {
             )));
         }
 
+        let dtype = src_desc.data_type();
         match target {
             ComputeTarget::Cpu => {
-                let compatible = src_desc.data_type() == DataType::Float
-                    && dst_desc.data_type() == DataType::Float;
-                if compatible {
-                    Ok(Some(Dispatch::Cpu))
-                } else {
-                    Ok(None)
-                }
+                Ok(dtype == DataType::Float && dst_desc.data_type() == DataType::Float)
             }
             ComputeTarget::Gpu(gpu) => {
-                let dtype = src_desc.data_type();
-                if dst_desc.data_type() != dtype {
-                    return Ok(None);
-                }
-
-                let src_dims = src_desc.dims();
-                let dst_dims = dst_desc.dims();
-                let pb = self.compute_pads(src_desc);
-
-                let (shader, local_size, push_constants, work_size) = match spatial_rank {
-                    1 => {
-                        let input_len = if src_dims.len() >= 3 {
-                            src_dims[2] as u32
-                        } else {
-                            1
-                        };
-                        let output_len = if dst_dims.len() >= 3 {
-                            dst_dims[2] as u32
-                        } else {
-                            1
-                        };
-
-                        let pc = PushConstants::new()
-                            .buffer(src)
-                            .buffer(dst)
-                            .push(src_dims[0] as u32)
-                            .push(src_dims[1] as u32)
-                            .push(input_len)
-                            .push(output_len)
-                            .push(self.kernel_shape.first().copied().unwrap_or(1) as u32)
-                            .push(self.strides.first().copied().unwrap_or(1) as u32)
-                            .push(self.dilations.first().copied().unwrap_or(1) as u32)
-                            .push(pb.first().copied().unwrap_or(0) as u32);
-
-                        let total = (src_dims[0] as u32) * (src_dims[1] as u32) * output_len;
-                        (
-                            &MAXPOOL_1D_SHADER,
-                            gpu.workgroup_size_1d(),
-                            pc,
-                            [total, 1, 1],
-                        )
-                    }
-                    2 => {
-                        let pc = PushConstants::new()
-                            .buffer(src)
-                            .buffer(dst)
-                            .push(src_dims[0] as u32)
-                            .push(src_dims[1] as u32)
-                            .push(src_dims[2] as u32)
-                            .push(src_dims[3] as u32)
-                            .push(dst_dims[2] as u32)
-                            .push(dst_dims[3] as u32)
-                            .push(self.kernel_shape.first().copied().unwrap_or(1) as u32)
-                            .push(self.kernel_shape.get(1).copied().unwrap_or(1) as u32)
-                            .push(self.strides.first().copied().unwrap_or(1) as u32)
-                            .push(self.strides.get(1).copied().unwrap_or(1) as u32)
-                            .push(self.dilations.first().copied().unwrap_or(1) as u32)
-                            .push(self.dilations.get(1).copied().unwrap_or(1) as u32)
-                            .push(pb.first().copied().unwrap_or(0) as u32)
-                            .push(pb.get(1).copied().unwrap_or(0) as u32);
-
-                        let out_w = dst_dims[3] as u32;
-                        let out_h = dst_dims[2] as u32;
-                        let batch_nc = (dst_dims[0] as u32) * (dst_dims[1] as u32);
-
-                        (
-                            &MAXPOOL_2D_SHADER,
-                            gpu.workgroup_size_2d(),
-                            pc,
-                            [out_w, out_h, batch_nc],
-                        )
-                    }
-                    3 => {
-                        let pc = PushConstants::new()
-                            .buffer(src)
-                            .buffer(dst)
-                            .push(src_dims[0] as u32)
-                            .push(src_dims[1] as u32)
-                            .push(src_dims[2] as u32)
-                            .push(src_dims[3] as u32)
-                            .push(src_dims[4] as u32)
-                            .push(dst_dims[2] as u32)
-                            .push(dst_dims[3] as u32)
-                            .push(dst_dims[4] as u32)
-                            .push(self.kernel_shape.first().copied().unwrap_or(1) as u32)
-                            .push(self.kernel_shape.get(1).copied().unwrap_or(1) as u32)
-                            .push(self.kernel_shape.get(2).copied().unwrap_or(1) as u32)
-                            .push(self.strides.first().copied().unwrap_or(1) as u32)
-                            .push(self.strides.get(1).copied().unwrap_or(1) as u32)
-                            .push(self.strides.get(2).copied().unwrap_or(1) as u32)
-                            .push(self.dilations.first().copied().unwrap_or(1) as u32)
-                            .push(self.dilations.get(1).copied().unwrap_or(1) as u32)
-                            .push(self.dilations.get(2).copied().unwrap_or(1) as u32)
-                            .push(pb.first().copied().unwrap_or(0) as u32)
-                            .push(pb.get(1).copied().unwrap_or(0) as u32)
-                            .push(pb.get(2).copied().unwrap_or(0) as u32);
-
-                        let out_w = dst_dims[4] as u32;
-                        let out_h = dst_dims[3] as u32;
-                        let out_d = dst_dims[2] as u32;
-                        let total_z = out_d * (dst_dims[0] as u32) * (dst_dims[1] as u32);
-
-                        (
-                            &MAXPOOL_3D_SHADER,
-                            gpu.workgroup_size_3d(),
-                            pc,
-                            [out_w, out_h, total_z],
-                        )
-                    }
-                    _ => unreachable!(),
-                };
-
-                let Some(spv) = gpu.get_spirv(shader, dtype) else {
-                    return Ok(None);
-                };
-
-                Ok(Some(Dispatch::Gpu(VkOperation::Compute {
-                    spv,
-                    local_size,
-                    work_size,
-                    push_constants,
-                })))
+                Ok(dst_desc.data_type() == dtype
+                    && gpu.get_spirv(&MAXPOOL_2D_SHADER, dtype).is_some())
             }
         }
     }
 
-    pub fn execute_cpu(&self, inputs: &[TensorId], outputs: &[TensorId], cm: &ComputeManager) {
+    pub fn record_gpu(
+        &self,
+        inputs: &[TensorId],
+        outputs: &[TensorId],
+        gpu: &Gpu,
+        cb: vk::CommandBuffer,
+        tensors: &TensorStore,
+    ) -> Result<(), VKMLError> {
         let (src, dst) = (inputs[0], outputs[0]);
-        let src_guard = cm.tensor_read(src);
+        let src_desc = tensors.read(src).desc();
+        let dst_desc = tensors.read(dst).desc();
+        let spatial_rank = src_desc.ndim().saturating_sub(2);
+        let dtype = src_desc.data_type();
+        let src_dims = src_desc.dims();
+        let dst_dims = dst_desc.dims();
+        let pb = self.compute_pads(src_desc);
+
+        let (shader, local_size, push_constants, work_size) = match spatial_rank {
+            1 => {
+                let input_len = src_dims.get(2).copied().unwrap_or(1) as u32;
+                let output_len = dst_dims.get(2).copied().unwrap_or(1) as u32;
+
+                let pc = PushConstants::new()
+                    .push(tensors.gpu_addr(src))
+                    .push(tensors.gpu_addr(dst))
+                    .push(src_dims[0] as u32)
+                    .push(src_dims[1] as u32)
+                    .push(input_len)
+                    .push(output_len)
+                    .push(self.kernel_shape.first().copied().unwrap_or(1) as u32)
+                    .push(self.strides.first().copied().unwrap_or(1) as u32)
+                    .push(self.dilations.first().copied().unwrap_or(1) as u32)
+                    .push(pb.first().copied().unwrap_or(0) as u32);
+
+                let total = (src_dims[0] as u32) * (src_dims[1] as u32) * output_len;
+                (
+                    &MAXPOOL_1D_SHADER,
+                    gpu.workgroup_size_1d(),
+                    pc,
+                    [total, 1, 1],
+                )
+            }
+            2 => {
+                let pc = PushConstants::new()
+                    .push(tensors.gpu_addr(src))
+                    .push(tensors.gpu_addr(dst))
+                    .push(src_dims[0] as u32)
+                    .push(src_dims[1] as u32)
+                    .push(src_dims[2] as u32)
+                    .push(src_dims[3] as u32)
+                    .push(dst_dims[2] as u32)
+                    .push(dst_dims[3] as u32)
+                    .push(self.kernel_shape.first().copied().unwrap_or(1) as u32)
+                    .push(self.kernel_shape.get(1).copied().unwrap_or(1) as u32)
+                    .push(self.strides.first().copied().unwrap_or(1) as u32)
+                    .push(self.strides.get(1).copied().unwrap_or(1) as u32)
+                    .push(self.dilations.first().copied().unwrap_or(1) as u32)
+                    .push(self.dilations.get(1).copied().unwrap_or(1) as u32)
+                    .push(pb.first().copied().unwrap_or(0) as u32)
+                    .push(pb.get(1).copied().unwrap_or(0) as u32);
+
+                let out_w = dst_dims[3] as u32;
+                let out_h = dst_dims[2] as u32;
+                let batch_nc = (dst_dims[0] as u32) * (dst_dims[1] as u32);
+
+                (
+                    &MAXPOOL_2D_SHADER,
+                    gpu.workgroup_size_2d(),
+                    pc,
+                    [out_w, out_h, batch_nc],
+                )
+            }
+            3 => {
+                let pc = PushConstants::new()
+                    .push(tensors.gpu_addr(src))
+                    .push(tensors.gpu_addr(dst))
+                    .push(src_dims[0] as u32)
+                    .push(src_dims[1] as u32)
+                    .push(src_dims[2] as u32)
+                    .push(src_dims[3] as u32)
+                    .push(src_dims[4] as u32)
+                    .push(dst_dims[2] as u32)
+                    .push(dst_dims[3] as u32)
+                    .push(dst_dims[4] as u32)
+                    .push(self.kernel_shape.first().copied().unwrap_or(1) as u32)
+                    .push(self.kernel_shape.get(1).copied().unwrap_or(1) as u32)
+                    .push(self.kernel_shape.get(2).copied().unwrap_or(1) as u32)
+                    .push(self.strides.first().copied().unwrap_or(1) as u32)
+                    .push(self.strides.get(1).copied().unwrap_or(1) as u32)
+                    .push(self.strides.get(2).copied().unwrap_or(1) as u32)
+                    .push(self.dilations.first().copied().unwrap_or(1) as u32)
+                    .push(self.dilations.get(1).copied().unwrap_or(1) as u32)
+                    .push(self.dilations.get(2).copied().unwrap_or(1) as u32)
+                    .push(pb.first().copied().unwrap_or(0) as u32)
+                    .push(pb.get(1).copied().unwrap_or(0) as u32)
+                    .push(pb.get(2).copied().unwrap_or(0) as u32);
+
+                let out_w = dst_dims[4] as u32;
+                let out_h = dst_dims[3] as u32;
+                let out_d = dst_dims[2] as u32;
+                let total_z = out_d * (dst_dims[0] as u32) * (dst_dims[1] as u32);
+
+                (
+                    &MAXPOOL_3D_SHADER,
+                    gpu.workgroup_size_3d(),
+                    pc,
+                    [out_w, out_h, total_z],
+                )
+            }
+            _ => unreachable!(),
+        };
+
+        let spv = gpu.get_spirv(shader, dtype).ok_or_else(|| {
+            VKMLError::Instruction(format!(
+                "MaxPool: unsupported dtype {:?} on {}",
+                dtype,
+                gpu.device_name()
+            ))
+        })?;
+
+        gpu.record_dispatch(cb, spv, local_size, work_size, push_constants.as_bytes());
+        Ok(())
+    }
+
+    pub fn execute_cpu(&self, inputs: &[TensorId], outputs: &[TensorId], tensors: &TensorStore) {
+        let (src, dst) = (inputs[0], outputs[0]);
+        let src_guard = tensors.read(src);
         let src_desc = src_guard.desc();
         let src_bytes = src_guard.get_cpu_memory_slice_or_panic();
 
-        let dst_guard = cm.tensor_write(dst);
+        let dst_guard = tensors.write(dst);
         let dst_desc = dst_guard.desc().clone();
         let dst_ptr = dst_guard.get_cpu_memory_mut_slice_or_panic();
 

@@ -1,10 +1,8 @@
 mod f32_cpu;
 
 use crate::{
-    ComputeManager,
-    instruction::{Dispatch, concat::f32_cpu::f32_cpu},
-    tensor::ComputeTarget,
-    tensor_graph::TensorId,
+    instruction::concat::f32_cpu::f32_cpu,
+    tensor::{ComputeTarget, TensorDesc, TensorId, TensorStore},
     utils::error::VKMLError,
 };
 use onnx_extractor::DataType;
@@ -15,43 +13,43 @@ pub struct Concat {
 }
 
 impl Concat {
-    pub fn select_operation(
+    pub fn supports(
         &self,
         inputs: &[TensorId],
         outputs: &[TensorId],
         target: &ComputeTarget,
-        cm: &ComputeManager,
-    ) -> Result<Option<Dispatch>, VKMLError> {
+        descs: &[TensorDesc],
+    ) -> Result<bool, VKMLError> {
         let dst = outputs[0];
         if inputs.is_empty() {
             return Err(VKMLError::Instruction("Concat has no sources".into()));
         }
 
         match target {
-            ComputeTarget::Gpu(_) => Ok(None),
+            ComputeTarget::Gpu(_) => Ok(false),
             ComputeTarget::Cpu => {
                 if self.dim != 1 {
-                    return Ok(None);
+                    return Ok(false);
                 }
-                let first_desc = cm.tensor_desc(inputs[0]);
+                let first_desc = &descs[inputs[0]];
                 if first_desc.dims().len() != 2 || first_desc.data_type() != DataType::Float {
-                    return Ok(None);
+                    return Ok(false);
                 }
-                if cm.tensor_desc(dst).data_type() != DataType::Float {
-                    return Ok(None);
+                if descs[dst].data_type() != DataType::Float {
+                    return Ok(false);
                 }
                 for &src_id in inputs {
-                    let desc = cm.tensor_desc(src_id);
+                    let desc = &descs[src_id];
                     if desc.data_type() != DataType::Float || desc.dims().len() != 2 {
-                        return Ok(None);
+                        return Ok(false);
                     }
                 }
-                Ok(Some(Dispatch::Cpu))
+                Ok(true)
             }
         }
     }
 
-    pub fn execute_cpu(&self, inputs: &[TensorId], outputs: &[TensorId], cm: &ComputeManager) {
+    pub fn execute_cpu(&self, inputs: &[TensorId], outputs: &[TensorId], tensors: &TensorStore) {
         let dst = outputs[0];
         assert_eq!(
             self.dim, 1,
@@ -64,14 +62,14 @@ impl Concat {
         );
 
         let first_source = inputs[0];
-        let first_desc = cm.tensor_read(first_source).desc().dims();
+        let first_desc = tensors.read(first_source).desc().dims();
         assert_eq!(first_desc.len(), 2, "Concat only supports 2D tensors");
         let batch_size = first_desc[0] as usize;
 
         let mut total_features: usize = 0;
         let mut source_features: Vec<usize> = Vec::with_capacity(inputs.len());
         for &src_id in inputs {
-            let src_desc = cm.tensor_read(src_id).desc().dims();
+            let src_desc = tensors.read(src_id).desc().dims();
             assert_eq!(
                 src_desc.len(),
                 2,
@@ -86,7 +84,7 @@ impl Concat {
             total_features += feat;
         }
 
-        let dst_desc = cm.tensor_read(dst).desc().dims();
+        let dst_desc = tensors.read(dst).desc().dims();
         assert_eq!(dst_desc.len(), 2, "Destination tensor must be 2D");
         assert_eq!(
             dst_desc[0] as usize, batch_size,
@@ -97,18 +95,15 @@ impl Concat {
             "Destination feature size mismatch"
         );
 
-        let mut owned_src_bytes: Vec<Vec<u8>> = Vec::with_capacity(inputs.len());
+        let mut src_bytes_vec: Vec<&[u8]> = Vec::with_capacity(inputs.len());
         let mut src_dims_vec: Vec<Vec<i64>> = Vec::with_capacity(inputs.len());
         for &src_id in inputs {
-            let src_tensor = cm.tensor_read(src_id);
-            let src_slice = src_tensor.get_cpu_memory_slice_or_panic();
-            owned_src_bytes.push(src_slice.to_vec());
+            let src_tensor = tensors.read(src_id);
+            src_bytes_vec.push(src_tensor.get_cpu_memory_slice_or_panic());
             src_dims_vec.push(src_tensor.desc().dims().to_vec());
         }
 
-        let src_bytes_vec: Vec<&[u8]> = owned_src_bytes.iter().map(|v| v.as_slice()).collect();
-
-        let dst_tensor = cm.tensor_write(dst);
+        let dst_tensor = tensors.write(dst);
         let op_datatype = dst_tensor.desc().data_type();
 
         let dst_bytes = dst_tensor.get_cpu_memory_mut_slice_or_panic();

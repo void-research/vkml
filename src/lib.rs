@@ -18,13 +18,11 @@ mod tensor_graph;
 
 mod importers;
 
-mod weight_initialiser;
-
 pub use compute::compute_manager::ComputeManager;
-pub use compute::optimisations::Optimisations;
 pub use importers::onnx_parser;
 pub use onnx_extractor::DataType;
 pub use tensor::Tensor;
 pub use tensor::TensorDesc;
 pub use tensor_graph::TensorGraph;
+pub use utils::Optimisations;
 pub use utils::error::VKMLError;

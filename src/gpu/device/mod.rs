@@ -14,9 +14,8 @@ use vulkanalia::{
 };
 
 use crate::{
-    compute::memory_tracker::MemoryTracker,
     gpu::{VkExtensions, shader::Shader},
-    utils::error::VKMLError,
+    utils::{MemoryTracker, error::VKMLError},
 };
 
 mod allocator;
@@ -44,10 +43,7 @@ pub struct Gpu {
     device_name: String,
     properties: vk::PhysicalDeviceProperties,
     subgroup_properties: vk::PhysicalDeviceSubgroupProperties,
-    push_descriptor_properties: vk::PhysicalDevicePushDescriptorProperties,
 
-    has_compute: bool,
-    max_compute_queue_count: u32,
     host_visible_device_local_bytes: u64, // bytes available on the device that satisfy DEVICE_LOCAL | HOST_VISIBLE | HOST_COHERENT
 
     physical_device: vk::PhysicalDevice,
@@ -66,7 +62,7 @@ pub struct Gpu {
     pipelines: Mutex<HashMap<(usize, [u32; 3]), vk::Pipeline>>,
     pipeline_layout: vk::PipelineLayout,
     command_pool: vk::CommandPool,
-    device: Arc<Device>,
+    device: Device,
     instance: Arc<Instance>,
 }
 
@@ -104,27 +100,22 @@ impl Gpu {
                 queue_priorities: &1.0f32,
             };
 
-            // Prepare extension name pointers, features, and p_next feature chain.
-            // Keep extras alive until after device creation so the pointer arrays and structs remain valid.
-            let extras = vk_extensions.prepare_device_create();
-
-            // currently only send to single compute queue
-            //driver will still parallelise work if possible
-            let device_create_info = vk::DeviceCreateInfo {
-                s_type: vk::StructureType::DEVICE_CREATE_INFO,
-                next: extras.device_create_next(),
-                flags: vk::DeviceCreateFlags::empty(),
-                queue_create_info_count: 1,
-                queue_create_infos: &queue_info,
-                enabled_layer_count: 0,
-                enabled_layer_names: std::ptr::null(),
-                enabled_extension_count: extras.name_ptrs.len() as u32,
-                enabled_extension_names: extras.name_ptrs.as_ptr(),
-                enabled_features: &extras.features,
-            };
-
-            let device =
-                Arc::new(instance.create_device(physical_device, &device_create_info, None)?);
+            // currently only send to single compute queue; driver will still parallelise work when possible
+            let device = vk_extensions.with_device_features(|p_next, ext_names, features| {
+                let device_create_info = vk::DeviceCreateInfo {
+                    s_type: vk::StructureType::DEVICE_CREATE_INFO,
+                    next: p_next,
+                    flags: vk::DeviceCreateFlags::empty(),
+                    queue_create_info_count: 1,
+                    queue_create_infos: &queue_info,
+                    enabled_layer_count: 0,
+                    enabled_layer_names: std::ptr::null(),
+                    enabled_extension_count: ext_names.len() as u32,
+                    enabled_extension_names: ext_names.as_ptr(),
+                    enabled_features: features,
+                };
+                instance.create_device(physical_device, &device_create_info, None)
+            })?;
 
             // get the single compute queue
             let compute_queue = device.get_device_queue(queue_family_index, 0);
@@ -147,15 +138,9 @@ impl Gpu {
                 quad_operations_in_all_stages: vk::FALSE,
             };
 
-            let mut push_props = vk::PhysicalDevicePushDescriptorProperties {
-                s_type: vk::StructureType::PHYSICAL_DEVICE_PUSH_DESCRIPTOR_PROPERTIES,
-                next: &mut subgroup_properties as *mut _ as *mut c_void,
-                max_push_descriptors: 0,
-            };
-
             let mut props2 = vk::PhysicalDeviceProperties2 {
                 s_type: vk::StructureType::PHYSICAL_DEVICE_PROPERTIES_2,
-                next: &mut push_props as *mut _ as *mut c_void,
+                next: &mut subgroup_properties as *mut _ as *mut c_void,
                 properties: Default::default(),
             };
 
@@ -233,13 +218,6 @@ impl Gpu {
                 }
             }
 
-            // check compute capability
-            let (has_compute, max_compute_queue_count) = queue_families
-                .iter()
-                .find(|props| props.queue_flags.contains(vk::QueueFlags::COMPUTE))
-                .map(|props| (true, props.queue_count))
-                .unwrap_or((false, 0));
-
             // calculate available memory budget
             let device_local_heap_index = (0..memory_properties.memory_type_count)
                 .find(|&i| {
@@ -278,10 +256,7 @@ impl Gpu {
                 device_name,
                 properties,
                 subgroup_properties,
-                push_descriptor_properties: push_props,
 
-                has_compute,
-                max_compute_queue_count,
                 host_visible_device_local_bytes,
 
                 physical_device,
@@ -570,7 +545,6 @@ impl std::fmt::Debug for Gpu {
         f.debug_struct("Gpu")
             .field("name", &self.device_name)
             .field("device_type", &self.properties.device_type)
-            .field("has_compute", &self.has_compute)
             .field("memory_budget", &self.memory_tracker.get_available())
             .field("memory_in_use", &in_use)
             .field(
@@ -589,14 +563,9 @@ impl std::fmt::Debug for Gpu {
                 "max_workgroup_invocations",
                 &self.properties.limits.max_compute_work_group_invocations,
             )
-            .field("max_compute_queue_count", &self.max_compute_queue_count)
             .field(
                 "max_shared_memory_size",
                 &self.properties.limits.max_compute_shared_memory_size,
-            )
-            .field(
-                "max_push_descriptors",
-                &self.push_descriptor_properties.max_push_descriptors,
             )
             .field("subgroup_size", &self.subgroup_properties.subgroup_size)
             .field(

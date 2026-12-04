@@ -5,13 +5,15 @@ use std::sync::atomic::{AtomicPtr, AtomicUsize, Ordering};
 
 use zero_pool::{Scope, global_pool};
 
-use crate::compute::compute_manager::ComputeManager;
+use crate::instruction::Instruction;
 use crate::scheduler::execution_plan::{ChunkId, ExecutionChunk, ExecutionPlan, Executor};
+use crate::tensor::TensorStore;
 use crate::utils::error::VKMLError;
 
 struct ExecutionState<'scope, 'env> {
     plan: &'env ExecutionPlan,
-    compute_manager: &'env ComputeManager,
+    operations: &'env [Instruction],
+    tensors: &'env TensorStore,
     remaining_deps: Box<[AtomicUsize]>,
     error: OnceLock<VKMLError>,
     scope: &'scope Scope<'scope, 'env>,
@@ -37,7 +39,8 @@ struct ChunkTask<'scope, 'env> {
 
 fn execute_chunk(
     chunk: &ExecutionChunk,
-    compute_manager: &ComputeManager,
+    operations: &[Instruction],
+    tensors: &TensorStore,
 ) -> Result<(), VKMLError> {
     match &chunk.execution {
         Executor::Gpu {
@@ -48,10 +51,7 @@ fn execute_chunk(
         Executor::Cpu => {
             for layer in &chunk.operation_layers {
                 for &op_id in layer {
-                    compute_manager
-                        .tensor_graph
-                        .get_instruction_or_panic(op_id)
-                        .execute_cpu(compute_manager);
+                    operations[op_id].execute_cpu(tensors);
                 }
             }
             Ok(())
@@ -63,7 +63,7 @@ fn chunk_execute_task(task: &ChunkTask<'_, '_>) {
     let state = task.state;
     let chunk = &state.plan.chunks[task.chunk_id];
 
-    if let Err(err) = execute_chunk(chunk, state.compute_manager) {
+    if let Err(err) = execute_chunk(chunk, state.operations, state.tensors) {
         let _ = state.error.set(err);
         return;
     }
@@ -80,11 +80,13 @@ fn chunk_execute_task(task: &ChunkTask<'_, '_>) {
 fn run_dag<'scope, 'env>(
     scope: &'scope Scope<'scope, 'env>,
     plan: &'env ExecutionPlan,
-    compute_manager: &'env ComputeManager,
+    operations: &'env [Instruction],
+    tensors: &'env TensorStore,
 ) -> Result<(), VKMLError> {
     let state = ExecutionState {
         plan,
-        compute_manager,
+        operations,
+        tensors,
         remaining_deps: plan
             .chunks
             .iter()
@@ -126,12 +128,13 @@ fn run_dag<'scope, 'env>(
 }
 
 pub fn execute_plan(
-    compute_manager: &ComputeManager,
+    operations: &[Instruction],
+    tensors: &TensorStore,
     plan: &ExecutionPlan,
 ) -> Result<(), VKMLError> {
     if plan.chunks.len() == 1 {
-        return execute_chunk(&plan.chunks[0], compute_manager);
+        return execute_chunk(&plan.chunks[0], operations, tensors);
     }
 
-    global_pool().scope(|scope| run_dag(scope, plan, compute_manager))
+    global_pool().scope(|scope| run_dag(scope, plan, operations, tensors))
 }
